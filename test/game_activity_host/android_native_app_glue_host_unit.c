@@ -42,8 +42,10 @@
 #include "game_activity_host_hooks.h"
 
 #define write(fd, buf, count) game_activity_host_write((fd), (buf), (count))
+#define read(fd, buf, count) game_activity_host_read((fd), (buf), (count))
 #define clock_gettime(clk_id, tp) game_activity_host_clock_gettime((clk_id), (tp))
 #define pthread_cond_timedwait(cond, mutex, abstime) \
     game_activity_host_pthread_cond_timedwait((cond), (mutex), (abstime))
+#define pthread_cond_wait(cond, mutex) game_activity_host_pthread_cond_wait((cond), (mutex))
 
 #include "../../game-activity/prefab-src/modules/game-activity/src/game-activity/native_app_glue/android_native_app_glue.c"

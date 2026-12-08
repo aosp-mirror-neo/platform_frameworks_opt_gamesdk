@@ -28,9 +28,11 @@ extern "C" {
 #endif
 
 ssize_t game_activity_host_write(int fd, const void* buf, size_t count);
+ssize_t game_activity_host_read(int fd, void* buf, size_t count);
 int game_activity_host_clock_gettime(clockid_t clock_id, struct timespec* tp);
 int game_activity_host_pthread_cond_timedwait(pthread_cond_t* cond, pthread_mutex_t* mutex,
                                               const struct timespec* abstime);
+int game_activity_host_pthread_cond_wait(pthread_cond_t* cond, pthread_mutex_t* mutex);
 
 #ifdef __cplusplus
 } // extern "C"
@@ -42,6 +44,8 @@ int game_activity_host_pthread_cond_timedwait(pthread_cond_t* cond, pthread_mute
 #include <game-activity/native_app_glue/android_native_app_glue.h>
 
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace game_activity_host {
 
@@ -50,14 +54,26 @@ enum class FaultMode {
     kOneShot = 1,
 };
 
+struct LogEntry {
+    int priority;
+    std::string tag;
+    std::string message;
+};
+
 void SetTimeScale(uint32_t scale);
 double VirtualNowMs();
 void AdvanceVirtualClockMs(double virtual_ms);
 int GetTimedWaitTimeoutCount();
+bool WaitForCondTimedWaitEntry(pthread_cond_t* cond, int timeout_real_ms);
+bool WaitForUntimedCondWaitCount(int min_waiters, int timeout_real_ms);
+void CancelTimedWaitObservers();
 
 void InjectWriteFault(FaultMode mode, int err_no, int target_fd = -1);
 void ClearWriteFault();
 int GetWriteFaultTriggers();
+
+void InjectReadFault(FaultMode mode, int err_no, int target_fd = -1, uint32_t skip_calls = 0);
+int GetReadFaultTriggers();
 
 void ResetAllFaults();
 
@@ -83,7 +99,17 @@ int GetActivityViolationCount();
 using AndroidMainHandler = std::function<void(struct android_app*)>;
 void SetAndroidMainHandler(GameActivity* activity, AndroidMainHandler handler);
 void ClearAndroidMainHandler(GameActivity* activity);
+int GetMaxConcurrentAndroidMain();
 
+std::vector<LogEntry> GetCapturedLogs();
+void ClearCapturedLogs();
+
+// Waits until GameActivity_releaseInternal reduces the activity's internal
+// refcount to 0 and its AConfiguration is deleted. Does not wait for
+// android_app->destroyed, ANativeWindow release, or android_app_release_ref;
+// use WaitForAllNativeThreadsExited for full teardown.
+bool WaitForActivityAndConfigReleased(GameActivity* activity, AAssetManager* asset_manager,
+                                      int timeout_real_ms);
 bool WaitForAllNativeThreadsExited(int timeout_real_ms);
 void ResetHostEnvironment();
 

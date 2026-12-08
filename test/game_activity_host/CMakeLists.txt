@@ -66,6 +66,7 @@ set(GAME_ACTIVITY_HOST_SOURCES
   game_activity_host_looper.cpp
   game_activity_host_stubs.cpp
   game_activity_host_test.cpp
+  game_activity_anr_host_test.cpp
 )
 
 set_source_files_properties(android_native_app_glue_host_unit.c PROPERTIES

@@ -111,10 +111,16 @@ bool IsConfigAliveForAssetManagerLocked(const LifecycleRegistry& registry, uint6
     return false;
 }
 
+struct EpochMainStats {
+    int active_count = 0;
+    int max_concurrent = 0;
+};
+
 struct MainDispatchState {
     std::mutex mutex;
     std::unordered_map<GameActivity*, std::pair<uint64_t, game_activity_host::AndroidMainHandler>>
             handlers;
+    std::unordered_map<uint64_t, EpochMainStats> epoch_stats;
 };
 
 MainDispatchState& GetMainDispatchState() {
@@ -349,6 +355,11 @@ void android_main(struct android_app* app) {
         } else {
             epoch = CurrentTestEpoch();
         }
+        auto& stats = state.epoch_stats[epoch];
+        stats.active_count++;
+        if (stats.active_count > stats.max_concurrent) {
+            stats.max_concurrent = stats.active_count;
+        }
     }
 
     const uint64_t previous_epoch = ThreadEpochSlot();
@@ -357,6 +368,14 @@ void android_main(struct android_app* app) {
         handler(app);
     }
     ThreadEpochSlot() = previous_epoch;
+
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        auto it = state.epoch_stats.find(epoch);
+        if (it != state.epoch_stats.end() && it->second.active_count > 0) {
+            it->second.active_count--;
+        }
+    }
 }
 
 } // extern "C"
@@ -534,6 +553,26 @@ void ClearAndroidMainHandler(GameActivity* activity) {
     state.handlers.erase(activity);
 }
 
+int GetMaxConcurrentAndroidMain() {
+    const uint64_t epoch = CurrentTestEpoch();
+    auto& state = GetMainDispatchState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    auto it = state.epoch_stats.find(epoch);
+    return it != state.epoch_stats.end() ? it->second.max_concurrent : 0;
+}
+
+bool WaitForActivityAndConfigReleased(GameActivity* activity, AAssetManager* asset_manager,
+                                      int timeout_real_ms) {
+    const uint64_t epoch = CurrentTestEpoch();
+    auto& registry = GetLifecycleRegistry();
+    std::unique_lock<std::mutex> lock(registry.mutex);
+    return registry.cv.wait_for(lock, std::chrono::milliseconds(timeout_real_ms), [&]() {
+        auto it = registry.activities.find(activity);
+        const int refs = it != registry.activities.end() ? it->second.internal_ref_count : 0;
+        return refs == 0 && !IsConfigAliveForAssetManagerLocked(registry, epoch, asset_manager);
+    });
+}
+
 bool WaitForAllNativeThreadsExited(int timeout_real_ms) {
     const uint64_t epoch = CurrentTestEpoch();
     auto& registry = GetLifecycleRegistry();
@@ -548,6 +587,7 @@ void ResetHostEnvironment() {
     AdvanceTestEpoch();
     ResetAllFaults();
     ResetClockState();
+    ClearCapturedLogs();
 }
 
 } // namespace game_activity_host

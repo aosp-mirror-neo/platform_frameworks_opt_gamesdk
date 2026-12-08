@@ -80,7 +80,7 @@ TEST_F(GameActivityHostTest, ResponsiveLifecycleFullTransitionAndCleanTeardown) 
     };
 
     HostActivitySession* session =
-            CreateSession(controller, const_cast<char*>(initial_state.data()),
+            CreateSession(controller, nullptr, const_cast<char*>(initial_state.data()),
                           initial_state.size());
     ASSERT_TRUE(session->WaitUntilRunning());
     ASSERT_TRUE(controller->WaitUntilEnteredMain());

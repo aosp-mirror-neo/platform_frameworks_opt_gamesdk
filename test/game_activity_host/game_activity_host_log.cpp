@@ -18,12 +18,56 @@
 #include <stdarg.h>
 #include <stdio.h>
 
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "game_activity_host_hooks.h"
+#include "game_activity_host_internal.h"
+
+namespace {
+
+struct LogSinkState {
+    std::mutex mutex;
+    std::vector<game_activity_host::LogEntry> entries;
+};
+
+LogSinkState& GetLogSinkState() {
+    static auto* const state = new LogSinkState();
+    return *state;
+}
+
+} // namespace
+
 extern "C" int __android_log_print(int prio, const char* tag, const char* fmt, ...) {
-    (void)prio;
-    (void)tag;
+    char buffer[1024];
     va_list args;
     va_start(args, fmt);
-    const int written = vsnprintf(nullptr, 0, fmt, args);
+    const int written = vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
+
+    const uint64_t log_epoch = game_activity_host::internal::CurrentThreadEpoch();
+    auto& sink = GetLogSinkState();
+    std::lock_guard<std::mutex> lock(sink.mutex);
+    if (log_epoch == game_activity_host::internal::CurrentTestEpoch()) {
+        sink.entries.push_back(
+                {prio, tag != nullptr ? std::string(tag) : std::string(), std::string(buffer)});
+    }
     return written;
 }
+
+namespace game_activity_host {
+
+std::vector<LogEntry> GetCapturedLogs() {
+    auto& sink = GetLogSinkState();
+    std::lock_guard<std::mutex> lock(sink.mutex);
+    return sink.entries;
+}
+
+void ClearCapturedLogs() {
+    auto& sink = GetLogSinkState();
+    std::lock_guard<std::mutex> lock(sink.mutex);
+    sink.entries.clear();
+}
+
+} // namespace game_activity_host

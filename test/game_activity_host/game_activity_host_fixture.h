@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -148,7 +149,19 @@ inline bool IsDestroyRequested(struct android_app* app) {
     return requested;
 }
 
+inline void DrainLooperUntilDestroy(struct android_app* app) {
+    while (!IsDestroyRequested(app)) {
+        int events = 0;
+        struct android_poll_source* source = nullptr;
+        const int ident = ALooper_pollOnce(-1, nullptr, &events, reinterpret_cast<void**>(&source));
+        if (ident >= 0 && source != nullptr) {
+            source->process(app, source);
+        }
+    }
+}
+
 struct NativeLoopController {
+    std::shared_ptr<Gate> entry_gate = std::make_shared<Gate>(true);
     std::atomic<bool> entered_main{false};
     std::atomic<bool> exited_main{false};
     std::atomic<bool> stop_early{false};
@@ -157,6 +170,8 @@ struct NativeLoopController {
 
     std::mutex state_mutex;
     std::condition_variable state_cv;
+    bool command_read_open = true;
+    bool waiting_at_command_gate = false;
     size_t post_process_count = 0;
     std::vector<int8_t> received_cmds;
     std::vector<ANativeWindow*> init_windows_seen;
@@ -165,6 +180,19 @@ struct NativeLoopController {
     std::vector<ANativeWindow*> redraw_windows_seen;
 
     std::function<void(struct android_app*, int8_t)> custom_on_cmd;
+
+    void SetCommandReadOpen(bool open) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        command_read_open = open;
+        if (open) {
+            state_cv.notify_all();
+        }
+    }
+
+    void UnblockAll() {
+        entry_gate->Open();
+        SetCommandReadOpen(true);
+    }
 
     bool WaitUntilEnteredMain(int timeout_real_ms = 5000) {
         std::unique_lock<std::mutex> lock(state_mutex);
@@ -176,6 +204,12 @@ struct NativeLoopController {
         std::unique_lock<std::mutex> lock(state_mutex);
         return state_cv.wait_for(lock, std::chrono::milliseconds(timeout_real_ms),
                                  [this]() { return exited_main.load(std::memory_order_acquire); });
+    }
+
+    bool WaitUntilStalledAtCommandGate(int timeout_real_ms = 5000) {
+        std::unique_lock<std::mutex> lock(state_mutex);
+        return state_cv.wait_for(lock, std::chrono::milliseconds(timeout_real_ms),
+                                 [this]() { return waiting_at_command_gate; });
     }
 
     bool WaitForCmdCount(int8_t cmd, size_t expected_count, int timeout_real_ms = 5000) {
@@ -207,6 +241,11 @@ struct NativeLoopController {
         }
         return count;
     }
+
+    size_t TotalPostProcessCount() {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        return post_process_count;
+    }
 };
 
 inline void RunStandardNativeLoop(struct android_app* app,
@@ -237,7 +276,25 @@ inline void RunStandardNativeLoop(struct android_app* app,
         controller->state_cv.notify_all();
     }
 
+    controller->entry_gate->Wait();
+
     while (!IsDestroyRequested(app) && !controller->stop_early.load(std::memory_order_acquire)) {
+        bool waited_at_gate = false;
+        {
+            std::unique_lock<std::mutex> lock(controller->state_mutex);
+            if (!controller->command_read_open) {
+                waited_at_gate = true;
+                controller->waiting_at_command_gate = true;
+                controller->state_cv.notify_all();
+                controller->state_cv.wait(lock, [&]() { return controller->command_read_open; });
+                controller->waiting_at_command_gate = false;
+            }
+        }
+        if (waited_at_gate &&
+            (IsDestroyRequested(app) || controller->stop_early.load(std::memory_order_acquire))) {
+            break;
+        }
+
         int events = 0;
         struct android_poll_source* source = nullptr;
         const int ident = ALooper_pollOnce(-1, nullptr, &events, reinterpret_cast<void**>(&source));
@@ -270,6 +327,7 @@ inline void RunStandardNativeLoop(struct android_app* app,
 class HostActivitySession {
 public:
     HostActivitySession(int id, std::shared_ptr<NativeLoopController> controller,
+                        game_activity_host::AndroidMainHandler custom_main = nullptr,
                         void* initial_saved_state = nullptr, size_t initial_saved_state_size = 0)
           : controller_(std::move(controller)) {
         asset_manager_tag_.id = id;
@@ -281,11 +339,16 @@ public:
         game_activity_host::RegisterActivity(&activity_);
         registered_ = true;
 
-        auto loop_controller = controller_;
-        game_activity_host::SetAndroidMainHandler(&activity_,
-                                                  [loop_controller](struct android_app* app) {
-                                                      RunStandardNativeLoop(app, loop_controller);
-                                                  });
+        if (custom_main) {
+            game_activity_host::SetAndroidMainHandler(&activity_, std::move(custom_main));
+        } else {
+            auto loop_controller = controller_;
+            game_activity_host::SetAndroidMainHandler(&activity_,
+                                                      [loop_controller](struct android_app* app) {
+                                                          RunStandardNativeLoop(app,
+                                                                                loop_controller);
+                                                      });
+        }
 
         GameActivity_onCreate(&activity_, initial_saved_state, initial_saved_state_size);
         app_ = static_cast<struct android_app*>(activity_.instance);
@@ -338,7 +401,17 @@ public:
         return ScopedLooperRef(looper);
     }
 
+    bool StallNative(int timeout_real_ms = 5000) {
+        controller_->SetCommandReadOpen(false);
+        ScopedLooperRef looper = AcquireLooper();
+        if (looper.get() != nullptr) {
+            ALooper_wake(looper.get());
+        }
+        return controller_->WaitUntilStalledAtCommandGate(timeout_real_ms);
+    }
+
     void ResumeNative() {
+        controller_->SetCommandReadOpen(true);
         ScopedLooperRef looper = AcquireLooper();
         if (looper.get() != nullptr) {
             ALooper_wake(looper.get());
@@ -346,7 +419,13 @@ public:
     }
 
     void UnblockNative() {
-        ResumeNative();
+        if (controller_) {
+            controller_->UnblockAll();
+        }
+        ScopedLooperRef looper = AcquireLooper();
+        if (looper.get() != nullptr) {
+            ALooper_wake(looper.get());
+        }
     }
 
     void Start() {
@@ -433,6 +512,9 @@ public:
         return destroyed_;
     }
 
+    int msgread() const {
+        return app_ != nullptr ? app_->msgread : -1;
+    }
     int msgwrite() const {
         return app_ != nullptr ? app_->msgwrite : -1;
     }
@@ -451,6 +533,8 @@ struct CapturedSavedState {
     bool called = false;
     int call_count = 0;
     std::string bytes;
+    struct android_app* app_to_lock = nullptr;
+    bool mutex_lock_succeeded = false;
 };
 
 inline void CaptureSavedStateRecallback(const char* bytes, int len, void* context) {
@@ -461,6 +545,22 @@ inline void CaptureSavedStateRecallback(const char* bytes, int len, void* contex
         state->bytes.assign(bytes, static_cast<size_t>(len));
     } else {
         state->bytes.clear();
+    }
+    if (state->app_to_lock != nullptr) {
+        state->mutex_lock_succeeded = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        for (;;) {
+            const int rc = pthread_mutex_trylock(&state->app_to_lock->mutex);
+            if (rc == 0) {
+                state->mutex_lock_succeeded = true;
+                pthread_mutex_unlock(&state->app_to_lock->mutex);
+                break;
+            }
+            if (rc != EBUSY || std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 }
 
@@ -555,6 +655,8 @@ protected:
     void TearDown() override {
         game_activity_host::ResetAllFaults();
         game_activity_host::SetTimeScale(1);
+        game_activity_host::CancelTimedWaitObservers();
+        tearing_down_->store(true, std::memory_order_release);
         for (const auto& gate : tracked_gates_) {
             gate->Open();
         }
@@ -603,18 +705,49 @@ protected:
     }
 
     HostActivitySession* CreateSession(std::shared_ptr<NativeLoopController> controller = nullptr,
+                                       game_activity_host::AndroidMainHandler custom_main = nullptr,
                                        void* initial_saved_state = nullptr,
                                        size_t initial_saved_state_size = 0) {
         if (!controller) {
             controller = std::make_shared<NativeLoopController>();
         }
         const int id = next_activity_id_++;
-        auto session = std::make_unique<HostActivitySession>(id, std::move(controller),
-                                                             initial_saved_state,
-                                                             initial_saved_state_size);
+        auto session =
+                std::make_unique<HostActivitySession>(id, std::move(controller),
+                                                      std::move(custom_main), initial_saved_state,
+                                                      initial_saved_state_size);
         HostActivitySession* raw = session.get();
         sessions_.push_back(std::move(session));
         return raw;
+    }
+
+    struct GatedSession {
+        HostActivitySession* session = nullptr;
+        std::shared_ptr<Gate> entered;
+        std::shared_ptr<Gate> run;
+        std::shared_ptr<Gate> done;
+    };
+
+    GatedSession CreateGatedSession(std::function<void(struct android_app*)> step) {
+        GatedSession gated;
+        gated.entered = CreateGate(false);
+        gated.run = CreateGate(false);
+        gated.done = CreateGate(false);
+        gated.session = CreateSession(nullptr,
+                                      [entered = gated.entered, run = gated.run, done = gated.done,
+                                       tearing_down = tearing_down_,
+                                       step = std::move(step)](struct android_app* app) {
+                                          entered->Open();
+                                          run->Wait();
+                                          if (tearing_down->load(std::memory_order_acquire) ||
+                                              IsDestroyRequested(app)) {
+                                              return;
+                                          }
+                                          step(app);
+                                          done->Open();
+                                          DrainLooperUntilDestroy(app);
+                                      });
+        return gated;
     }
 
     HostActivitySession* CreateRunningSession(
@@ -627,6 +760,7 @@ protected:
 
 private:
     int next_activity_id_ = 1;
+    std::shared_ptr<std::atomic<bool>> tearing_down_ = std::make_shared<std::atomic<bool>>(false);
     std::vector<std::shared_ptr<Gate>> tracked_gates_;
     std::vector<std::unique_ptr<HostActivitySession>> sessions_;
 };

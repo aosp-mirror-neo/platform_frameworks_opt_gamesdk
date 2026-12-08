@@ -38,6 +38,7 @@ struct FaultConfig {
 struct FaultInjectorState {
     std::mutex mutex;
     FaultConfig write_fault;
+    FaultConfig read_fault;
 };
 
 FaultInjectorState& GetFaultState() {
@@ -108,6 +109,15 @@ ssize_t game_activity_host_write(int fd, const void* buf, size_t count) {
     return write(fd, buf, count);
 }
 
+ssize_t game_activity_host_read(int fd, void* buf, size_t count) {
+    int injected_errno = 0;
+    if (TryConsumeFault(&FaultInjectorState::read_fault, fd, -1, &injected_errno)) {
+        errno = injected_errno;
+        return -1;
+    }
+    return read(fd, buf, count);
+}
+
 } // extern "C"
 
 namespace game_activity_host {
@@ -124,10 +134,19 @@ int GetWriteFaultTriggers() {
     return GetTriggers(&FaultInjectorState::write_fault);
 }
 
+void InjectReadFault(FaultMode mode, int err_no, int target_fd, uint32_t skip_calls) {
+    SetFault(&FaultInjectorState::read_fault, mode, err_no, target_fd, -1, skip_calls);
+}
+
+int GetReadFaultTriggers() {
+    return GetTriggers(&FaultInjectorState::read_fault);
+}
+
 void ResetAllFaults() {
     auto& state = GetFaultState();
     std::lock_guard<std::mutex> lock(state.mutex);
     state.write_fault = FaultConfig{};
+    state.read_fault = FaultConfig{};
 }
 
 } // namespace game_activity_host

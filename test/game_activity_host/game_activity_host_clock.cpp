@@ -20,13 +20,18 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <unordered_map>
 
 #include "game_activity_host_hooks.h"
 #include "game_activity_host_internal.h"
 
 namespace {
 
+using game_activity_host::internal::CurrentTestEpoch;
+using game_activity_host::internal::CurrentThreadEpoch;
 using game_activity_host::internal::kNsPerMs;
 using game_activity_host::internal::kNsPerSec;
 using game_activity_host::internal::RealMonotonicNowNs;
@@ -57,6 +62,19 @@ struct VirtualClockState {
 VirtualClockState& GetVirtualClockState() {
     static auto* const state = new VirtualClockState();
     return *state;
+}
+
+struct TimedWaitTracker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::unordered_map<pthread_cond_t*, int> active_waiters;
+    std::unordered_map<uint64_t, int> active_untimed_waiters;
+    bool cancelled = false;
+};
+
+TimedWaitTracker& GetTimedWaitTracker() {
+    static auto* const tracker = new TimedWaitTracker();
+    return *tracker;
 }
 
 uint64_t VirtualNowNs() {
@@ -105,7 +123,23 @@ int game_activity_host_pthread_cond_timedwait(pthread_cond_t* cond, pthread_mute
             static_cast<uint64_t>(wait_scale);
     const struct timespec real_deadline = NsToTimespec(RealMonotonicNowNs() + real_remaining_ns);
 
+    {
+        auto& tracker = GetTimedWaitTracker();
+        std::lock_guard<std::mutex> lock(tracker.mutex);
+        tracker.active_waiters[cond]++;
+        tracker.cv.notify_all();
+    }
+
     const int rc = pthread_cond_timedwait(cond, mutex, &real_deadline);
+
+    {
+        auto& tracker = GetTimedWaitTracker();
+        std::lock_guard<std::mutex> lock(tracker.mutex);
+        auto it = tracker.active_waiters.find(cond);
+        if (it != tracker.active_waiters.end() && --it->second <= 0) {
+            tracker.active_waiters.erase(it);
+        }
+    }
 
     if (rc == ETIMEDOUT) {
         auto& state = GetVirtualClockState();
@@ -118,6 +152,29 @@ int game_activity_host_pthread_cond_timedwait(pthread_cond_t* cond, pthread_mute
     return rc;
 }
 
+int game_activity_host_pthread_cond_wait(pthread_cond_t* cond, pthread_mutex_t* mutex) {
+    const uint64_t epoch = CurrentThreadEpoch();
+    {
+        auto& tracker = GetTimedWaitTracker();
+        std::lock_guard<std::mutex> lock(tracker.mutex);
+        tracker.active_untimed_waiters[epoch]++;
+        tracker.cv.notify_all();
+    }
+
+    const int rc = pthread_cond_wait(cond, mutex);
+
+    {
+        auto& tracker = GetTimedWaitTracker();
+        std::lock_guard<std::mutex> lock(tracker.mutex);
+        auto it = tracker.active_untimed_waiters.find(epoch);
+        if (it != tracker.active_untimed_waiters.end() && --it->second <= 0) {
+            tracker.active_untimed_waiters.erase(it);
+        }
+        tracker.cv.notify_all();
+    }
+    return rc;
+}
+
 } // extern "C"
 
 namespace game_activity_host {
@@ -125,11 +182,18 @@ namespace game_activity_host {
 namespace internal {
 
 void ResetClockState() {
-    auto& state = GetVirtualClockState();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    state.wait_scale = kDefaultTimeScale;
-    state.virtual_now_ns = kInitialVirtualEpochNs;
-    state.timed_wait_timeout_count = 0;
+    {
+        auto& state = GetVirtualClockState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.wait_scale = kDefaultTimeScale;
+        state.virtual_now_ns = kInitialVirtualEpochNs;
+        state.timed_wait_timeout_count = 0;
+    }
+    {
+        auto& tracker = GetTimedWaitTracker();
+        std::lock_guard<std::mutex> lock(tracker.mutex);
+        tracker.cancelled = false;
+    }
 }
 
 } // namespace internal
@@ -161,6 +225,53 @@ int GetTimedWaitTimeoutCount() {
     auto& state = GetVirtualClockState();
     std::lock_guard<std::mutex> lock(state.mutex);
     return state.timed_wait_timeout_count;
+}
+
+bool WaitForCondTimedWaitEntry(pthread_cond_t* cond, int timeout_real_ms) {
+    if (cond == nullptr) {
+        return false;
+    }
+    auto& tracker = GetTimedWaitTracker();
+    std::unique_lock<std::mutex> lock(tracker.mutex);
+    bool entered = false;
+    tracker.cv.wait_for(lock, std::chrono::milliseconds(timeout_real_ms), [&]() {
+        auto it = tracker.active_waiters.find(cond);
+        if (it != tracker.active_waiters.end() && it->second > 0) {
+            entered = true;
+            return true;
+        }
+        return tracker.cancelled;
+    });
+    return entered;
+}
+
+bool WaitForUntimedCondWaitCount(int min_waiters, int timeout_real_ms) {
+    if (min_waiters <= 0) {
+        return true;
+    }
+    const uint64_t epoch = CurrentTestEpoch();
+    auto& tracker = GetTimedWaitTracker();
+    std::unique_lock<std::mutex> lock(tracker.mutex);
+    bool reached = false;
+    tracker.cv.wait_for(lock, std::chrono::milliseconds(timeout_real_ms), [&]() {
+        if (tracker.cancelled) {
+            return true;
+        }
+        auto it = tracker.active_untimed_waiters.find(epoch);
+        if (it != tracker.active_untimed_waiters.end() && it->second >= min_waiters) {
+            reached = true;
+            return true;
+        }
+        return false;
+    });
+    return reached;
+}
+
+void CancelTimedWaitObservers() {
+    auto& tracker = GetTimedWaitTracker();
+    std::lock_guard<std::mutex> lock(tracker.mutex);
+    tracker.cancelled = true;
+    tracker.cv.notify_all();
 }
 
 } // namespace game_activity_host
