@@ -15,7 +15,10 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <mutex>
@@ -39,6 +42,9 @@ struct FaultInjectorState {
     std::mutex mutex;
     FaultConfig write_fault;
     FaultConfig read_fault;
+    FaultConfig fcntl_fault;
+    FaultConfig malloc_fault;
+    FaultConfig realloc_fault;
 };
 
 FaultInjectorState& GetFaultState() {
@@ -118,6 +124,43 @@ ssize_t game_activity_host_read(int fd, void* buf, size_t count) {
     return read(fd, buf, count);
 }
 
+int game_activity_host_fcntl(int fd, int cmd, ...) {
+    int injected_errno = 0;
+    if (TryConsumeFault(&FaultInjectorState::fcntl_fault, fd, cmd, &injected_errno)) {
+        errno = injected_errno;
+        return -1;
+    }
+    switch (cmd) {
+        case F_GETFL:
+            return fcntl(fd, cmd);
+        case F_SETFL: {
+            va_list args;
+            va_start(args, cmd);
+            const int arg = va_arg(args, int);
+            va_end(args);
+            return fcntl(fd, cmd, arg);
+        }
+        default:
+            abort();
+    }
+}
+
+void* game_activity_host_malloc(size_t size) {
+    if (TryConsumeFault(&FaultInjectorState::malloc_fault, -1, -1, nullptr)) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    return malloc(size);
+}
+
+void* game_activity_host_realloc(void* ptr, size_t size) {
+    if (TryConsumeFault(&FaultInjectorState::realloc_fault, -1, -1, nullptr)) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    return realloc(ptr, size);
+}
+
 } // extern "C"
 
 namespace game_activity_host {
@@ -138,8 +181,45 @@ void InjectReadFault(FaultMode mode, int err_no, int target_fd, uint32_t skip_ca
     SetFault(&FaultInjectorState::read_fault, mode, err_no, target_fd, -1, skip_calls);
 }
 
+void ClearReadFault() {
+    ClearFault(&FaultInjectorState::read_fault);
+}
+
 int GetReadFaultTriggers() {
     return GetTriggers(&FaultInjectorState::read_fault);
+}
+
+void InjectFcntlFault(FaultMode mode, int err_no, int target_fd, int target_cmd,
+                      uint32_t skip_matches) {
+    SetFault(&FaultInjectorState::fcntl_fault, mode, err_no, target_fd, target_cmd, skip_matches);
+}
+
+void ClearFcntlFault() {
+    ClearFault(&FaultInjectorState::fcntl_fault);
+}
+
+int GetFcntlFaultTriggers() {
+    return GetTriggers(&FaultInjectorState::fcntl_fault);
+}
+
+void InjectMallocFault(FaultMode mode, uint32_t skip_calls) {
+    SetFault(&FaultInjectorState::malloc_fault, mode, ENOMEM, -1, -1, skip_calls);
+}
+
+int GetMallocFaultTriggers() {
+    return GetTriggers(&FaultInjectorState::malloc_fault);
+}
+
+void InjectReallocFault(FaultMode mode, uint32_t skip_calls) {
+    SetFault(&FaultInjectorState::realloc_fault, mode, ENOMEM, -1, -1, skip_calls);
+}
+
+void ClearReallocFault() {
+    ClearFault(&FaultInjectorState::realloc_fault);
+}
+
+int GetReallocFaultTriggers() {
+    return GetTriggers(&FaultInjectorState::realloc_fault);
 }
 
 void ResetAllFaults() {
@@ -147,6 +227,9 @@ void ResetAllFaults() {
     std::lock_guard<std::mutex> lock(state.mutex);
     state.write_fault = FaultConfig{};
     state.read_fault = FaultConfig{};
+    state.fcntl_fault = FaultConfig{};
+    state.malloc_fault = FaultConfig{};
+    state.realloc_fault = FaultConfig{};
 }
 
 } // namespace game_activity_host

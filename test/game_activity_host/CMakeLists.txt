@@ -54,7 +54,7 @@ include_directories(SYSTEM
 )
 
 set(GAME_ACTIVITY_EVENTS_SOURCE
-  ../../game-activity/prefab-src/modules/game-activity/src/game-activity/GameActivityEvents.cpp
+  game_activity_events_host_unit.cpp
 )
 
 set(GAME_ACTIVITY_HOST_SOURCES
@@ -67,6 +67,8 @@ set(GAME_ACTIVITY_HOST_SOURCES
   game_activity_host_stubs.cpp
   game_activity_host_test.cpp
   game_activity_anr_host_test.cpp
+  game_activity_command_pipe_host_test.cpp
+  game_activity_events_host_test.cpp
 )
 
 set_source_files_properties(android_native_app_glue_host_unit.c PROPERTIES
@@ -94,6 +96,10 @@ add_executable(game_activity_host_test ${GAME_ACTIVITY_HOST_SOURCES})
 target_compile_options(game_activity_host_test PRIVATE ${GAME_ACTIVITY_HOST_CXX_WARNING_OPTIONS})
 target_link_libraries(game_activity_host_test ${GAME_ACTIVITY_HOST_TEST_LIBS})
 agdk_enable_host_coverage(game_activity_host_test)
+# These test binaries (plain, TSan, and ASan) must be run through ctest for
+# per-test process isolation rather than directly (unlike swappy_host_test),
+# and without --gtest_repeat > 1, because LOGW_ONCE uses a process-wide static
+# latch that is never reset within a process.
 gtest_discover_tests(game_activity_host_test PROPERTIES TIMEOUT 30)
 
 if(AGDK_HOST_HAS_TSAN)

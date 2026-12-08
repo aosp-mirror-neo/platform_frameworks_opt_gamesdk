@@ -37,12 +37,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../game-activity/prefab-src/modules/game-activity/src/game-activity/GameActivityEvents_internal.h"
 #include "../../game-activity/prefab-src/modules/game-activity/src/game-activity/GameActivity_internal.h"
 #include "game-activity/native_app_glue/android_native_app_glue.h"
 #include "game_activity_host_hooks.h"
 
 #define write(fd, buf, count) game_activity_host_write((fd), (buf), (count))
 #define read(fd, buf, count) game_activity_host_read((fd), (buf), (count))
+#define fcntl game_activity_host_fcntl
+#define realloc(ptr, size) game_activity_host_realloc((ptr), (size))
 #define clock_gettime(clk_id, tp) game_activity_host_clock_gettime((clk_id), (tp))
 #define pthread_cond_timedwait(cond, mutex, abstime) \
     game_activity_host_pthread_cond_timedwait((cond), (mutex), (abstime))

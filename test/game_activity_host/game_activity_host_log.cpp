@@ -64,6 +64,18 @@ std::vector<LogEntry> GetCapturedLogs() {
     return sink.entries;
 }
 
+size_t CountCapturedLogs(int priority, const std::string& substring) {
+    auto& sink = GetLogSinkState();
+    std::lock_guard<std::mutex> lock(sink.mutex);
+    size_t count = 0;
+    for (const auto& entry : sink.entries) {
+        if (entry.priority == priority && entry.message.find(substring) != std::string::npos) {
+            count++;
+        }
+    }
+    return count;
+}
+
 void ClearCapturedLogs() {
     auto& sink = GetLogSinkState();
     std::lock_guard<std::mutex> lock(sink.mutex);

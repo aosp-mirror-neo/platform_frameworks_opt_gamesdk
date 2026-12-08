@@ -29,6 +29,9 @@ extern "C" {
 
 ssize_t game_activity_host_write(int fd, const void* buf, size_t count);
 ssize_t game_activity_host_read(int fd, void* buf, size_t count);
+int game_activity_host_fcntl(int fd, int cmd, ...);
+void* game_activity_host_malloc(size_t size);
+void* game_activity_host_realloc(void* ptr, size_t size);
 int game_activity_host_clock_gettime(clockid_t clock_id, struct timespec* tp);
 int game_activity_host_pthread_cond_timedwait(pthread_cond_t* cond, pthread_mutex_t* mutex,
                                               const struct timespec* abstime);
@@ -52,6 +55,7 @@ namespace game_activity_host {
 enum class FaultMode {
     kNone = 0,
     kOneShot = 1,
+    kSticky = 2,
 };
 
 struct LogEntry {
@@ -73,7 +77,20 @@ void ClearWriteFault();
 int GetWriteFaultTriggers();
 
 void InjectReadFault(FaultMode mode, int err_no, int target_fd = -1, uint32_t skip_calls = 0);
+void ClearReadFault();
 int GetReadFaultTriggers();
+
+void InjectFcntlFault(FaultMode mode, int err_no, int target_fd = -1, int target_cmd = -1,
+                      uint32_t skip_matches = 0);
+void ClearFcntlFault();
+int GetFcntlFaultTriggers();
+
+void InjectMallocFault(FaultMode mode, uint32_t skip_calls = 0);
+int GetMallocFaultTriggers();
+
+void InjectReallocFault(FaultMode mode, uint32_t skip_calls = 0);
+void ClearReallocFault();
+int GetReallocFaultTriggers();
 
 void ResetAllFaults();
 
@@ -102,6 +119,7 @@ void ClearAndroidMainHandler(GameActivity* activity);
 int GetMaxConcurrentAndroidMain();
 
 std::vector<LogEntry> GetCapturedLogs();
+size_t CountCapturedLogs(int priority, const std::string& substring = {});
 void ClearCapturedLogs();
 
 // Waits until GameActivity_releaseInternal reduces the activity's internal
