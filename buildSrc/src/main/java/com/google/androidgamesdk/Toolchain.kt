@@ -99,13 +99,21 @@ abstract class Toolchain {
                 File(project_.projectDir, "../../../prebuilts").exists())
     }
 
-    fun getCMakePath(): String {
-        val sdkCmake = File(System.getenv("ANDROID_HOME") ?: "", "cmake/3.22.1/bin/cmake" + osExecutableSuffix())
-        if (sdkCmake.exists()) return sdkCmake.path
-        val prebuiltCmake = File(prebuiltsDir, "cmake/" + osFolderName(ExternalToolName.CMAKE) + "/bin/cmake" + osExecutableSuffix())
-        if (prebuiltCmake.exists()) return prebuiltCmake.path
-        return "cmake"
+    private fun findCMakeTool(name: String): String {
+        val executable = name + osExecutableSuffix()
+        val androidHome = System.getenv("ANDROID_HOME")
+        if (!androidHome.isNullOrEmpty()) {
+            val sdkTool = File(androidHome, "cmake/3.22.1/bin/$executable")
+            if (sdkTool.exists()) return sdkTool.path
+        }
+        val prebuiltTool = File(prebuiltsDir, "cmake/" + osFolderName(ExternalToolName.CMAKE) + "/bin/$executable")
+        if (prebuiltTool.exists()) return prebuiltTool.path
+        return name
     }
+
+    fun getCMakePath(): String = findCMakeTool("cmake")
+
+    fun getCTestPath(): String = findCMakeTool("ctest")
 
     fun getNinjaPath(): String {
         val sdkNinja = File(System.getenv("ANDROID_HOME") ?: "", "cmake/3.22.1/bin/ninja" + osExecutableSuffix())

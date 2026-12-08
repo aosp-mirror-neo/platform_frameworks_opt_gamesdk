@@ -21,72 +21,7 @@ project(swappy_host_test CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-foreach(repo_root_rel "../../.." "../../../.." "../../../../..")
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${repo_root_rel}/external/googletest")
-    set(ANDROID_GTEST_DIR "${repo_root_rel}/external/googletest")
-    break()
-  endif()
-endforeach()
-
-find_package(Threads REQUIRED)
-
-if(ANDROID_GTEST_DIR)
-  set(BUILD_GMOCK OFF)
-  set(INSTALL_GTEST OFF)
-  add_subdirectory("${ANDROID_GTEST_DIR}" googletest-build)
-else()
-  # Without the AOSP checkout around gamesdk, use an installed googletest,
-  # such as the one from `brew install googletest`.
-  find_package(GTest REQUIRED)
-endif()
-
-if(AGDK_ENABLE_COVERAGE)
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --coverage -O0 -g -Wno-error")
-  set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O0 -g")
-  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} --coverage")
-endif()
-
-if(DEFINED ENV{PREBUILTS_DIR} AND EXISTS "$ENV{PREBUILTS_DIR}")
-  set(AGDK_PREBUILTS_DIR "$ENV{PREBUILTS_DIR}")
-else()
-  foreach(repo_root_rel "../../.." "../../../.." "../../../../..")
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${repo_root_rel}/prebuilts")
-      set(AGDK_PREBUILTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${repo_root_rel}/prebuilts")
-      break()
-    endif()
-  endforeach()
-endif()
-
-if(APPLE)
-  set(SWAPPY_HOST_JDK_ARCHS darwin-arm64 darwin-x86)
-  set(SWAPPY_HOST_JNI_MD_DIR darwin)
-elseif(WIN32)
-  set(SWAPPY_HOST_JDK_ARCHS windows-x86)
-  set(SWAPPY_HOST_JNI_MD_DIR win32)
-else()
-  set(SWAPPY_HOST_JDK_ARCHS linux-x86)
-  set(SWAPPY_HOST_JNI_MD_DIR linux)
-endif()
-
-set(SWAPPY_HOST_JNI_INCLUDE_DIRS)
-if(AGDK_PREBUILTS_DIR)
-  foreach(jdk_ver jdk21 jdk17)
-    foreach(jdk_arch ${SWAPPY_HOST_JDK_ARCHS})
-      set(jdk_inc "${AGDK_PREBUILTS_DIR}/jdk/${jdk_ver}/${jdk_arch}/include")
-      if(EXISTS "${jdk_inc}/jni.h")
-        set(SWAPPY_HOST_JNI_INCLUDE_DIRS "${jdk_inc}" "${jdk_inc}/${SWAPPY_HOST_JNI_MD_DIR}")
-        break()
-      endif()
-    endforeach()
-    if(SWAPPY_HOST_JNI_INCLUDE_DIRS)
-      break()
-    endif()
-  endforeach()
-endif()
-if(NOT SWAPPY_HOST_JNI_INCLUDE_DIRS)
-  find_package(JNI REQUIRED)
-  set(SWAPPY_HOST_JNI_INCLUDE_DIRS ${JNI_INCLUDE_DIRS})
-endif()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../common/host_test_common.cmake")
 
 set(SWAPPY_HOST_VULKAN_INCLUDE_DIR)
 if(AGDK_PREBUILTS_DIR)
@@ -111,7 +46,7 @@ include_directories(
   ../../test/common
 )
 include_directories(SYSTEM
-  ${SWAPPY_HOST_JNI_INCLUDE_DIRS}
+  ${AGDK_HOST_JNI_INCLUDE_DIRS}
   ${SWAPPY_HOST_VULKAN_INCLUDE_DIR}
 )
 
@@ -168,9 +103,6 @@ set(SWAPPY_HOST_TEST_LIBS
   ${CMAKE_DL_LIBS}
 )
 
-include(CheckCXXSourceCompiles)
-include(CMakePushCheckState)
-
 cmake_push_check_state(RESET)
 set(CMAKE_REQUIRED_FLAGS "-Wthread-safety -Werror=thread-safety -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS")
 check_cxx_source_compiles("
@@ -197,29 +129,23 @@ add_executable(swappy_host_test ${SWAPPY_HOST_TEST_SOURCES})
 target_compile_options(swappy_host_test PRIVATE ${SWAPPY_HOST_TEST_COMPILE_OPTIONS})
 target_compile_definitions(swappy_host_test PRIVATE ${SWAPPY_HOST_TEST_COMPILE_DEFINITIONS})
 target_link_libraries(swappy_host_test ${SWAPPY_HOST_TEST_LIBS})
+agdk_enable_host_coverage(swappy_host_test)
 gtest_discover_tests(swappy_host_test PROPERTIES TIMEOUT 10)
 
 add_executable(swappy_host_trace_off_test ${SWAPPY_HOST_TRACE_OFF_TEST_SOURCES})
 target_compile_options(swappy_host_trace_off_test PRIVATE ${SWAPPY_HOST_TEST_COMPILE_OPTIONS})
 target_compile_definitions(swappy_host_trace_off_test PRIVATE ${SWAPPY_HOST_TEST_COMPILE_DEFINITIONS} AGDK_TRACE=0)
 target_link_libraries(swappy_host_trace_off_test ${SWAPPY_HOST_TEST_LIBS})
+agdk_enable_host_coverage(swappy_host_trace_off_test)
 gtest_discover_tests(swappy_host_trace_off_test TEST_PREFIX "trace_off." PROPERTIES TIMEOUT 10)
 
-if(UNIX AND NOT AGDK_ENABLE_COVERAGE)
-  cmake_push_check_state(RESET)
-  set(CMAKE_REQUIRED_FLAGS "-fsanitize=thread")
-  set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=thread")
-  check_cxx_source_compiles("int main() { return 0; }" SWAPPY_HAS_TSAN)
-  cmake_pop_check_state()
-
-  if(SWAPPY_HAS_TSAN)
-    add_executable(swappy_host_tsan_test ${SWAPPY_HOST_TEST_SOURCES})
-    target_compile_options(swappy_host_tsan_test PRIVATE
-      ${SWAPPY_HOST_TEST_COMPILE_OPTIONS} -fsanitize=thread -g -O1)
-    target_compile_definitions(swappy_host_tsan_test PRIVATE
-      ${SWAPPY_HOST_TEST_COMPILE_DEFINITIONS})
-    target_link_options(swappy_host_tsan_test PRIVATE -fsanitize=thread)
-    target_link_libraries(swappy_host_tsan_test ${SWAPPY_HOST_TEST_LIBS})
-    gtest_discover_tests(swappy_host_tsan_test TEST_PREFIX "tsan." PROPERTIES TIMEOUT 10)
-  endif()
+if(UNIX AND NOT AGDK_ENABLE_COVERAGE AND AGDK_HOST_HAS_TSAN)
+  add_executable(swappy_host_tsan_test ${SWAPPY_HOST_TEST_SOURCES})
+  target_compile_options(swappy_host_tsan_test PRIVATE
+    ${SWAPPY_HOST_TEST_COMPILE_OPTIONS} -fsanitize=thread -g -O1)
+  target_compile_definitions(swappy_host_tsan_test PRIVATE
+    ${SWAPPY_HOST_TEST_COMPILE_DEFINITIONS})
+  target_link_options(swappy_host_tsan_test PRIVATE -fsanitize=thread)
+  target_link_libraries(swappy_host_tsan_test ${SWAPPY_HOST_TEST_LIBS})
+  gtest_discover_tests(swappy_host_tsan_test TEST_PREFIX "tsan." PROPERTIES TIMEOUT 10)
 endif()

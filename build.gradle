@@ -183,10 +183,9 @@ def getTempPath() {
     return new File("$projectDir/../.temp").getPath()
 }
 
-def buildHostModule(subdir, buildType) {
+def buildHostModule(subdir, buildType, buildKey = "host") {
     def toolchain = getLocalToolchain()
     def buildOptions = new BuildOptions(buildType, true, "c++_static", "host")
-    def buildKey = "host"
     def workingFolder = joinPath(getTempPath(), buildKey, '.cmake')
     def outputFolder = joinPath(getOutPath(), buildKey)
     def cmakeProjectFolder = joinPath("$projectDir", subdir)
@@ -195,7 +194,7 @@ def buildHostModule(subdir, buildType) {
     runAndroidCMake(project, buildFolders, toolchain, buildOptions, [], getGitCommit())
     runNinja(project, toolchain, workingFolder)
 
-    return [buildKey: buildKey, outputFolder: outputFolder]
+    return [buildKey: buildKey, outputFolder: outputFolder, workingFolder: workingFolder, ctestPath: toolchain.getCTestPath()]
 }
 
 def buildNativeModules(BuildOptions buildOptions, Toolchain toolchain, Collection<NativeLibrary> libraries, subdir) {
@@ -840,7 +839,61 @@ task localUnitTests {
     }
 }
 
+def isLinuxHost = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("linux")
+
+task gameActivityHostTests {
+    doLast {
+        def buildInfo = buildHostModule("test/game_activity_host", "Release", "host_game_activity")
+        def enableCoverage = project.findProperty("enableCoverage")
+            ?.toString()?.equalsIgnoreCase("true") == true
+        def ctestArgs = [buildInfo.ctestPath, "--output-on-failure"]
+        if (!enableCoverage) {
+            def jobs = Math.max(1, Math.min(8, Runtime.runtime.availableProcessors()))
+            ctestArgs.addAll(["-j", jobs.toString()])
+        }
+        def ctestCommand = ctestArgs
+        // NDK 27 Clang 18 TSan fails under Linux 6.6+ ASLR.
+        // Wrap the full ctest call because PRE_TEST discovery runs at startup.
+        if (isLinuxHost && new File(buildInfo.outputFolder, "game_activity_host_tsan_test").exists()) {
+            def osArch = System.getProperty("os.arch").toLowerCase(Locale.ROOT)
+            def setarchArch = (osArch == "amd64" || osArch == "x86_64") ? "x86_64"
+                : (osArch == "aarch64" || osArch == "arm64") ? "aarch64"
+                : osArch
+            def probeOut = new ByteArrayOutputStream()
+            def canDisableAslr = false
+            def probeError = null
+            try {
+                def probe = exec {
+                    commandLine "setarch", setarchArch, "-R", "true"
+                    ignoreExitValue = true
+                    standardOutput = probeOut
+                    errorOutput = probeOut
+                }
+                canDisableAslr = (probe.exitValue == 0)
+                if (!canDisableAslr) {
+                    probeError = "exit ${probe.exitValue}: ${probeOut.toString().trim()}"
+                }
+            } catch (Exception e) {
+                probeError = e.message
+            }
+            if (canDisableAslr) {
+                logger.lifecycle("Running gameActivityHostTests under setarch ${setarchArch} -R")
+                ctestCommand = ["setarch", setarchArch, "-R"] + ctestArgs
+            } else {
+                logger.warn("setarch ${setarchArch} -R unavailable (${probeError}); running ctest directly")
+            }
+        }
+        exec {
+            workingDir buildInfo.workingFolder
+            commandLine ctestCommand
+        }
+    }
+}
+
 task hostUnitTests {
+    if (isLinuxHost) {
+        dependsOn gameActivityHostTests
+    }
     doLast {
         def buildInfo = buildHostModule("test/swappy_host", "Release")
         exec {
@@ -852,7 +905,7 @@ task hostUnitTests {
             commandLine "./swappy_host_trace_off_test"
         }
         def enableCoverage = project.findProperty("enableCoverage")
-            ?.toString()?.toBoolean() == true
+            ?.toString()?.equalsIgnoreCase("true") == true
         if (!enableCoverage && new File(buildInfo.outputFolder, "swappy_host_tsan_test").exists()) {
             exec {
                 workingDir buildInfo.outputFolder

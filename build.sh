@@ -12,7 +12,7 @@
 # ./build.sh testApks
 #   Assembles instrumentation and debug test APKs and exports to dist directory
 # ./build.sh hostUnitTests
-#   Runs the host C++ unit tests (swappy_host_test) with prebuilt JDK environment
+#   Runs the host C++ unit tests (swappy_host_test, and game_activity_host_test on Linux) with prebuilt JDK environment
 
 # ./build.sh coverageBundle: write the .gcno bundle from testApks to DIST_DIR.
 # ./build.sh coverageTests: run the tools/coverage unit and corpus tests.
@@ -202,13 +202,22 @@ run_coverage_tests() {
 }
 
 generate_host_coverage_report() {
-    if [[ ! -d ../.temp/host/.cmake || ! -f ../out_game_activity/reports/jacoco/jacocoTestReport/jacocoTestReport.xml ]]; then
+    local host_os
+    host_os="$(uname -s)"
+    local native_build_dirs=(--native-build-dir ../.temp/host/.cmake)
+    # gameActivityHostTests runs only on Linux hosts (build.gradle isLinuxHost).
+    if [[ "$host_os" == Linux ]]; then
+        native_build_dirs+=(--native-build-dir ../.temp/host_game_activity/.cmake)
+    fi
+    if [[ ! -d ../.temp/host/.cmake ||
+          ! -f ../out_game_activity/reports/jacoco/jacocoTestReport/jacocoTestReport.xml ||
+          ( "$host_os" == Linux && ! -d ../.temp/host_game_activity/.cmake ) ]]; then
         echo "error: host coverage inputs not found; run './build.sh hostUnitTests' first" >&2
         exit 1
     fi
     python3 tools/coverage report \
         --out "$dist_dir/host_coverage" \
-        --native-build-dir ../.temp/host/.cmake \
+        "${native_build_dirs[@]}" \
         --diff-base=HEAD~1 \
         --jacoco-xml="../out_game_activity/reports/jacoco/jacocoTestReport/jacocoTestReport.xml"
     # A path-mapping regression yields an empty report, not an error.
@@ -292,7 +301,7 @@ then
     exit
 elif [[ $1 == "hostUnitTests" ]]
 then
-    find ../.temp/host/.cmake -name "*.gcda" -delete 2>/dev/null || true
+    find ../.temp/host/.cmake ../.temp/host_game_activity/.cmake -name "*.gcda" -delete 2>/dev/null || true
     ./gradlew hostUnitTests \
         :game-activity:testDebugUnitTest :game-activity:jacocoTestReport \
         :buildSrc:test \
