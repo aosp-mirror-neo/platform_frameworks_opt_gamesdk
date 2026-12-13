@@ -88,6 +88,13 @@ inline float GameActivityPointerAxes_getY(const GameActivityPointerAxes* pointer
  * `AMOTION_EVENT_AXIS_X` and `AMOTION_EVENT_AXIS_Y` that are enabled by
  * default.
  *
+ * For pure `AINPUT_SOURCE_TOUCHSCREEN` events (exact match, not combined
+ * sources such as `AINPUT_SOURCE_STYLUS`), only touchscreen-capable axes are
+ * populated: `X`, `Y`, `PRESSURE`, `SIZE`, `TOUCH_MAJOR`, `TOUCH_MINOR`,
+ * `TOOL_MAJOR`, `TOOL_MINOR`, `ORIENTATION`, `DISTANCE`, and `TILT`. Other
+ * enabled axes remain `0` on those events and are still reported for other
+ * input sources.
+ *
  * If the axis index is out of range, nothing is done.
  */
 void GameActivityPointerAxes_enableAxis(int32_t axis);

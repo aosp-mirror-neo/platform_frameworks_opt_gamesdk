@@ -22,24 +22,57 @@
 #include <sys/system_properties.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include "GameActivityEvents_internal.h"
 #include "system_utils.h"
 
-static bool enabledAxes[GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT] =
-        {/* AMOTION_EVENT_AXIS_X */ true,
-         /* AMOTION_EVENT_AXIS_Y */ true,
-         // Disable all other axes by default (they can be enabled using
-         // `GameActivityPointerAxes_enableAxis`).
-         false};
+static_assert(GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT <= 64,
+              "enabledAxes bitmask requires <= 64 axes");
+
+// Axes populated for pure AINPUT_SOURCE_TOUCHSCREEN events, including
+// AXIS_DISTANCE and AXIS_TILT. Skipping joystick, gamepad, mouse, scroll, and
+// other non-touchscreen axes avoids wasted marshaling on pure touchscreen
+// events while preserving full axis reporting for other input sources
+// (including combined stylus sources).
+static constexpr uint64_t kTouchscreenAxesMask = (1ULL << AMOTION_EVENT_AXIS_X) |
+        (1ULL << AMOTION_EVENT_AXIS_Y) | (1ULL << AMOTION_EVENT_AXIS_PRESSURE) |
+        (1ULL << AMOTION_EVENT_AXIS_SIZE) | (1ULL << AMOTION_EVENT_AXIS_TOUCH_MAJOR) |
+        (1ULL << AMOTION_EVENT_AXIS_TOUCH_MINOR) | (1ULL << AMOTION_EVENT_AXIS_TOOL_MAJOR) |
+        (1ULL << AMOTION_EVENT_AXIS_TOOL_MINOR) | (1ULL << AMOTION_EVENT_AXIS_ORIENTATION) |
+        (1ULL << AMOTION_EVENT_AXIS_DISTANCE) | (1ULL << AMOTION_EVENT_AXIS_TILT);
+
+static std::atomic<uint64_t> gEnabledAxesMask{(1ULL << AMOTION_EVENT_AXIS_X) |
+                                              (1ULL << AMOTION_EVENT_AXIS_Y)};
+
+static inline bool isAxisEnabled(int32_t axis) {
+    if (axis < 0 || axis >= GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT) {
+        return false;
+    }
+    return (gEnabledAxesMask.load(std::memory_order_acquire) & (1ULL << axis)) != 0;
+}
+
+static inline uint64_t getActiveAxesMaskForSource(int32_t source) {
+    uint64_t mask = gEnabledAxesMask.load(std::memory_order_acquire);
+    if (source == AINPUT_SOURCE_TOUCHSCREEN) {
+        mask &= kTouchscreenAxesMask;
+    }
+    return mask;
+}
+
+extern "C" uint64_t GameActivityEvents_getActiveAxesMaskForSource(int32_t source) {
+    return getActiveAxesMaskForSource(source);
+}
 
 extern "C" void GameActivityPointerAxes_enableAxis(int32_t axis) {
     if (axis < 0 || axis >= GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT) {
         return;
     }
 
-    enabledAxes[axis] = true;
+    gEnabledAxesMask.fetch_or(1ULL << axis, std::memory_order_acq_rel);
 }
 
 float GameActivityPointerAxes_getAxisValue(const GameActivityPointerAxes* pointerInfo,
@@ -48,7 +81,7 @@ float GameActivityPointerAxes_getAxisValue(const GameActivityPointerAxes* pointe
         return 0;
     }
 
-    if (!enabledAxes[axis]) {
+    if (!isAxisEnabled(axis)) {
         ALOGW("Axis %d must be enabled before it can be accessed.", axis);
         return 0;
     }
@@ -61,7 +94,7 @@ extern "C" void GameActivityPointerAxes_disableAxis(int32_t axis) {
         return;
     }
 
-    enabledAxes[axis] = false;
+    gEnabledAxesMask.fetch_and(~(1ULL << axis), std::memory_order_acq_rel);
 }
 
 float GameActivityMotionEvent_getHistoricalAxisValue(const GameActivityMotionEvent* event, int axis,
@@ -70,7 +103,7 @@ float GameActivityMotionEvent_getHistoricalAxisValue(const GameActivityMotionEve
         ALOGE("Invalid axis %d", axis);
         return -1;
     }
-    if (pointerIndex < 0 || pointerIndex >= event->pointerCount) {
+    if (pointerIndex < 0 || pointerIndex >= static_cast<int>(event->pointerCount)) {
         ALOGE("Invalid pointer index %d", pointerIndex);
         return -1;
     }
@@ -78,8 +111,11 @@ float GameActivityMotionEvent_getHistoricalAxisValue(const GameActivityMotionEve
         ALOGE("Invalid history index %d", historyPos);
         return -1;
     }
-    if (!enabledAxes[axis]) {
+    if (!isAxisEnabled(axis)) {
         ALOGW("Axis %d must be enabled before it can be accessed.", axis);
+        return 0;
+    }
+    if (event->historicalAxisValues == nullptr) {
         return 0;
     }
 
@@ -91,51 +127,10 @@ float GameActivityMotionEvent_getHistoricalAxisValue(const GameActivityMotionEve
             ->historicalAxisValues[historyValuesOffset + pointerOffset + static_cast<size_t>(axis)];
 }
 
-static struct {
-    jmethodID getDeviceId;
-    jmethodID getSource;
-    jmethodID getAction;
-
-    jmethodID getEventTime;
-    jmethodID getDownTime;
-
-    jmethodID getFlags;
-    jmethodID getMetaState;
-
-    jmethodID getActionButton;
-    jmethodID getButtonState;
-    jmethodID getClassification;
-    jmethodID getEdgeFlags;
-
-    jmethodID getHistorySize;
-    jmethodID getHistoricalEventTime;
-
-    jmethodID getPointerCount;
-    jmethodID getPointerId;
-
-    jmethodID getToolType;
-
-    jmethodID getRawX;
-    jmethodID getRawY;
-    jmethodID getXPrecision;
-    jmethodID getYPrecision;
-    jmethodID getAxisValue;
-
-    jmethodID getHistoricalAxisValue;
-} gMotionEventClassInfo;
-
-// Resets historical buffer fields on event and allocates axis and timestamp
-// arrays for pointerCount * historySize samples with overflow checks. Returns
-// false (leaving fields nulled and historySize set to 0) on invalid counts,
-// overflow, or allocation failure. Logs a warning on overflow or allocation
-// failure.
-static bool allocHistoricalBuffers(GameActivityMotionEvent* event, size_t pointerCount,
-                                   int historySize) {
-    event->historySize = 0;
-    event->historicalAxisValues = nullptr;
-    event->historicalEventTimesMillis = nullptr;
-    event->historicalEventTimesNanos = nullptr;
-
+// Computes historical axis value count for pointerCount * historySize with
+// overflow checks. Returns false on invalid counts or size_t overflow.
+static bool computeHistoricalAxisCount(size_t pointerCount, int historySize,
+                                       size_t* outAxisValuesCount) {
     if (historySize <= 0 || pointerCount == 0) {
         return false;
     }
@@ -158,7 +153,28 @@ static bool allocHistoricalBuffers(GameActivityMotionEvent* event, size_t pointe
               historySize, pointerCount);
         return false;
     }
-    float* historicalAxisValues = static_cast<float*>(malloc(sizeof(float) * axisValuesCount));
+    *outAxisValuesCount = axisValuesCount;
+    return true;
+}
+
+// Resets historical buffer fields on event and allocates zeroed axis and
+// timestamp arrays for pointerCount * historySize samples with overflow checks.
+// Returns false (leaving fields nulled and historySize set to 0) on invalid
+// counts, overflow, or allocation failure. Logs a warning on overflow or
+// allocation failure.
+static bool allocHistoricalBuffers(GameActivityMotionEvent* event, size_t pointerCount,
+                                   int historySize) {
+    event->historySize = 0;
+    event->historicalAxisValues = nullptr;
+    event->historicalEventTimesMillis = nullptr;
+    event->historicalEventTimesNanos = nullptr;
+
+    size_t axisValuesCount = 0;
+    if (!computeHistoricalAxisCount(pointerCount, historySize, &axisValuesCount)) {
+        return false;
+    }
+    const size_t historyCount = static_cast<size_t>(historySize);
+    float* historicalAxisValues = static_cast<float*>(calloc(axisValuesCount, sizeof(float)));
     int64_t* historicalMillis = static_cast<int64_t*>(malloc(sizeof(int64_t) * historyCount));
     int64_t* historicalNanos = static_cast<int64_t*>(malloc(sizeof(int64_t) * historyCount));
     if (historicalAxisValues == nullptr || historicalMillis == nullptr ||
@@ -215,111 +231,168 @@ extern "C" void GameActivityMotionEvent_copy(GameActivityMotionEvent* dst,
            sizeof(int64_t) * historyCount);
 }
 
-static void initMotionEvents(JNIEnv* env) {
-    int sdkVersion = gamesdk::GetSystemPropAsInt("ro.build.version.sdk");
-    gMotionEventClassInfo = {0};
-    jclass motionEventClass = env->FindClass("android/view/MotionEvent");
-    gMotionEventClassInfo.getDeviceId = env->GetMethodID(motionEventClass, "getDeviceId", "()I");
-    gMotionEventClassInfo.getSource = env->GetMethodID(motionEventClass, "getSource", "()I");
-    gMotionEventClassInfo.getAction = env->GetMethodID(motionEventClass, "getAction", "()I");
-    gMotionEventClassInfo.getEventTime = env->GetMethodID(motionEventClass, "getEventTime", "()J");
-    gMotionEventClassInfo.getDownTime = env->GetMethodID(motionEventClass, "getDownTime", "()J");
-    gMotionEventClassInfo.getFlags = env->GetMethodID(motionEventClass, "getFlags", "()I");
-    gMotionEventClassInfo.getMetaState = env->GetMethodID(motionEventClass, "getMetaState", "()I");
-    if (sdkVersion >= 23) {
-        gMotionEventClassInfo.getActionButton =
-                env->GetMethodID(motionEventClass, "getActionButton", "()I");
+extern "C" bool GameActivityMotionEvent_fromPackedJava(
+        JNIEnv* env, GameActivityMotionEvent* out_event, int packedPointerCount, int historySize,
+        uint64_t activeAxesMask, jintArray packedInts, jfloatArray packedFloats,
+        jlongArray packedHistTimes) {
+    out_event->pointerCount = 0;
+    out_event->historySize = 0;
+    out_event->historicalAxisValues = nullptr;
+    out_event->historicalEventTimesMillis = nullptr;
+    out_event->historicalEventTimesNanos = nullptr;
+
+    if (packedPointerCount < 0 || historySize < 0) {
+        ALOGE("Invalid packed MotionEvent counts (packedPointerCount=%d, historySize=%d)",
+              packedPointerCount, historySize);
+        return false;
     }
-    if (sdkVersion >= 14) {
-        gMotionEventClassInfo.getButtonState =
-                env->GetMethodID(motionEventClass, "getButtonState", "()I");
+
+    constexpr uint64_t kValidAxesMask = (GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT == 64)
+            ? ~uint64_t{0}
+            : ((uint64_t{1} << GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT) - 1U);
+    if ((activeAxesMask & ~kValidAxesMask) != 0) {
+        ALOGE("Invalid packed MotionEvent activeAxesMask: 0x%llx",
+              static_cast<unsigned long long>(activeAxesMask));
+        return false;
     }
-    if (sdkVersion >= 29) {
-        gMotionEventClassInfo.getClassification =
-                env->GetMethodID(motionEventClass, "getClassification", "()I");
+
+    if (packedPointerCount == 0) {
+        return true;
     }
-    gMotionEventClassInfo.getEdgeFlags = env->GetMethodID(motionEventClass, "getEdgeFlags", "()I");
 
-    gMotionEventClassInfo.getHistorySize =
-            env->GetMethodID(motionEventClass, "getHistorySize", "()I");
-    gMotionEventClassInfo.getHistoricalEventTime =
-            env->GetMethodID(motionEventClass, "getHistoricalEventTime", "(I)J");
-
-    gMotionEventClassInfo.getPointerCount =
-            env->GetMethodID(motionEventClass, "getPointerCount", "()I");
-    gMotionEventClassInfo.getPointerId = env->GetMethodID(motionEventClass, "getPointerId", "(I)I");
-    gMotionEventClassInfo.getToolType = env->GetMethodID(motionEventClass, "getToolType", "(I)I");
-    if (sdkVersion >= 29) {
-        gMotionEventClassInfo.getRawX = env->GetMethodID(motionEventClass, "getRawX", "(I)F");
-        gMotionEventClassInfo.getRawY = env->GetMethodID(motionEventClass, "getRawY", "(I)F");
+    int activeAxes[GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT];
+    int activeAxisCount = 0;
+    {
+        uint64_t m = activeAxesMask;
+        while (m != 0) {
+            int axis = __builtin_ctzll(m);
+            m &= m - 1;
+            activeAxes[activeAxisCount++] = axis;
+        }
     }
-    gMotionEventClassInfo.getXPrecision =
-            env->GetMethodID(motionEventClass, "getXPrecision", "()F");
-    gMotionEventClassInfo.getYPrecision =
-            env->GetMethodID(motionEventClass, "getYPrecision", "()F");
-    gMotionEventClassInfo.getAxisValue =
-            env->GetMethodID(motionEventClass, "getAxisValue", "(II)F");
 
-    gMotionEventClassInfo.getHistoricalAxisValue =
-            env->GetMethodID(motionEventClass, "getHistoricalAxisValue", "(III)F");
-}
+    const int storedPointerCount =
+            std::min(packedPointerCount, GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT);
+    const size_t packedPtrSz = static_cast<size_t>(packedPointerCount);
+    const size_t storedPtrSz = static_cast<size_t>(storedPointerCount);
+    const size_t histSz = static_cast<size_t>(historySize);
+    const size_t axisSz = static_cast<size_t>(activeAxisCount);
+    const size_t ptrFloatStride = 2U + axisSz;
+    constexpr size_t kMaxJSize = static_cast<size_t>(INT32_MAX);
 
-extern "C" void GameActivityMotionEvent_fromJava(JNIEnv* env, jobject motionEvent,
-                                                 GameActivityMotionEvent* out_event,
-                                                 int pointerCount, int historySize) {
-    pointerCount =
-            std::max(0, std::min(pointerCount, GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT));
-    out_event->pointerCount = pointerCount;
-    for (int i = 0; i < pointerCount; ++i) {
-        out_event->pointers[i] = {
-                /*id=*/env->CallIntMethod(motionEvent, gMotionEventClassInfo.getPointerId, i),
-                /*toolType=*/
-                env->CallIntMethod(motionEvent, gMotionEventClassInfo.getToolType, i),
-                /*axisValues=*/{0},
-                /*rawX=*/gMotionEventClassInfo.getRawX
-                        ? env->CallFloatMethod(motionEvent, gMotionEventClassInfo.getRawX, i)
-                        : 0,
-                /*rawY=*/gMotionEventClassInfo.getRawY
-                        ? env->CallFloatMethod(motionEvent, gMotionEventClassInfo.getRawY, i)
-                        : 0,
-        };
+    if (packedPtrSz > kMaxJSize / 2U || packedPtrSz > kMaxJSize / ptrFloatStride) {
+        ALOGE("Overflow computing packed MotionEvent buffer size (pointers=%d, axes=%d)",
+              packedPointerCount, activeAxisCount);
+        return false;
+    }
+    const size_t packedCurrentFloats = packedPtrSz * ptrFloatStride;
+    size_t packedHistFloats = 0;
+    if (histSz > 0 && axisSz > 0) {
+        if (packedPtrSz > kMaxJSize / axisSz ||
+            histSz > (kMaxJSize - packedCurrentFloats) / (packedPtrSz * axisSz)) {
+            ALOGE("Overflow computing packed MotionEvent history size (pointers=%d, history=%d,"
+                  " axes=%d)",
+                  packedPointerCount, historySize, activeAxisCount);
+            return false;
+        }
+        packedHistFloats = histSz * packedPtrSz * axisSz;
+    }
 
-        for (int axisIndex = 0; axisIndex < GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT; ++axisIndex) {
-            if (enabledAxes[axisIndex]) {
-                out_event->pointers[i].axisValues[axisIndex] =
-                        env->CallFloatMethod(motionEvent, gMotionEventClassInfo.getAxisValue,
-                                             axisIndex, i);
+    const jsize needInts = static_cast<jsize>(packedPtrSz * 2U);
+    const jsize needFloats = static_cast<jsize>(packedCurrentFloats + packedHistFloats);
+    if (packedInts == nullptr || env->GetArrayLength(packedInts) < needInts) {
+        ALOGE("Invalid packed MotionEvent int array (need %d)", static_cast<int>(needInts));
+        return false;
+    }
+    if (packedFloats == nullptr || env->GetArrayLength(packedFloats) < needFloats) {
+        ALOGE("Invalid packed MotionEvent float array (need %d)", static_cast<int>(needFloats));
+        return false;
+    }
+    if (historySize > 0 &&
+        (packedHistTimes == nullptr ||
+         env->GetArrayLength(packedHistTimes) < static_cast<jsize>(historySize))) {
+        ALOGE("Invalid packed MotionEvent historical timestamp array (need %d)", historySize);
+        return false;
+    }
+
+    int storedHistorySize = historySize;
+    if (storedHistorySize > 0 &&
+        !allocHistoricalBuffers(out_event, storedPtrSz, storedHistorySize)) {
+        storedHistorySize = 0;
+    }
+
+    jint ints[GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT * 2];
+    env->GetIntArrayRegion(packedInts, 0, static_cast<jsize>(storedPtrSz * 2U), ints);
+    if (env->ExceptionCheck()) {
+        ALOGE("JNI exception reading packed MotionEvent int array");
+        GameActivityMotionEvent_destroy(out_event);
+        return false;
+    }
+
+    const size_t copyFloatsSz = (storedHistorySize > 0) ? (packedCurrentFloats + packedHistFloats)
+                                                        : (storedPtrSz * ptrFloatStride);
+    constexpr size_t kStackFloatCapacity = 256;
+    jfloat stackFloats[kStackFloatCapacity];
+    std::vector<jfloat> heapFloats;
+    jfloat* floats = stackFloats;
+    if (copyFloatsSz > kStackFloatCapacity) {
+        heapFloats.resize(copyFloatsSz);
+        floats = heapFloats.data();
+    }
+    env->GetFloatArrayRegion(packedFloats, 0, static_cast<jsize>(copyFloatsSz), floats);
+    if (env->ExceptionCheck()) {
+        ALOGE("JNI exception reading packed MotionEvent float array");
+        GameActivityMotionEvent_destroy(out_event);
+        return false;
+    }
+
+    if (storedHistorySize > 0) {
+        static_assert(sizeof(jlong) == sizeof(int64_t), "jlong must match int64_t size");
+        static_assert(alignof(jlong) == alignof(int64_t), "jlong must match int64_t alignment");
+        env->GetLongArrayRegion(packedHistTimes, 0, static_cast<jsize>(storedHistorySize),
+                                reinterpret_cast<jlong*>(out_event->historicalEventTimesMillis));
+        if (env->ExceptionCheck()) {
+            ALOGE("JNI exception reading packed MotionEvent historical timestamp array");
+            GameActivityMotionEvent_destroy(out_event);
+            return false;
+        }
+    }
+
+    for (int i = 0; i < storedPointerCount; ++i) {
+        const size_t intBase = static_cast<size_t>(i) * 2U;
+        const size_t floatBase = static_cast<size_t>(i) * ptrFloatStride;
+        GameActivityPointerAxes& ptr = out_event->pointers[i];
+        ptr.id = ints[intBase];
+        ptr.toolType = ints[intBase + 1];
+        std::memset(ptr.axisValues, 0, sizeof(ptr.axisValues));
+        ptr.rawX = floats[floatBase];
+        ptr.rawY = floats[floatBase + 1];
+        for (int a = 0; a < activeAxisCount; ++a) {
+            ptr.axisValues[activeAxes[a]] = floats[floatBase + 2U + static_cast<size_t>(a)];
+        }
+    }
+
+    for (int h = 0; h < storedHistorySize; ++h) {
+        out_event->historicalEventTimesNanos[h] =
+                out_event->historicalEventTimesMillis[h] * 1000000LL;
+        const size_t outHistBase =
+                static_cast<size_t>(h) * storedPtrSz * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+        const size_t inHistBase =
+                packedCurrentFloats + static_cast<size_t>(h) * packedPtrSz * axisSz;
+        for (int i = 0; i < storedPointerCount; ++i) {
+            float* axisValues =
+                    &out_event->historicalAxisValues[outHistBase +
+                                                     static_cast<size_t>(i) *
+                                                             GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT];
+            const size_t inPtrBase = inHistBase + static_cast<size_t>(i) * axisSz;
+            for (int a = 0; a < activeAxisCount; ++a) {
+                axisValues[activeAxes[a]] = floats[inPtrBase + static_cast<size_t>(a)];
             }
         }
     }
 
-    if (!allocHistoricalBuffers(out_event, static_cast<size_t>(pointerCount), historySize)) {
-        return;
-    }
-
-    for (int historyIndex = 0; historyIndex < historySize; historyIndex++) {
-        out_event->historicalEventTimesMillis[historyIndex] =
-                env->CallLongMethod(motionEvent, gMotionEventClassInfo.getHistoricalEventTime,
-                                    historyIndex);
-        out_event->historicalEventTimesNanos[historyIndex] =
-                out_event->historicalEventTimesMillis[historyIndex] * 1000000;
-        for (int i = 0; i < pointerCount; ++i) {
-            const size_t pointerOffset =
-                    static_cast<size_t>(i) * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
-            const size_t historyAxisOffset = static_cast<size_t>(historyIndex) *
-                    static_cast<size_t>(pointerCount) * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
-            float* axisValues = &out_event->historicalAxisValues[historyAxisOffset + pointerOffset];
-            for (int axisIndex = 0; axisIndex < GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
-                 ++axisIndex) {
-                if (enabledAxes[axisIndex]) {
-                    axisValues[axisIndex] =
-                            env->CallFloatMethod(motionEvent,
-                                                 gMotionEventClassInfo.getHistoricalAxisValue,
-                                                 axisIndex, i, historyIndex);
-                }
-            }
-        }
-    }
+    out_event->pointerCount = static_cast<uint32_t>(storedPointerCount);
+    return true;
 }
 
 static struct {
@@ -387,6 +460,5 @@ extern "C" void GameActivityKeyEvent_fromJava(JNIEnv* env, jobject keyEvent,
 }
 
 extern "C" void GameActivityEventsInit(JNIEnv* env) {
-    initMotionEvents(env);
     initKeyEvents(env);
 }

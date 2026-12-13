@@ -18,13 +18,19 @@
 #include <android/log.h>
 #include <game-activity/GameActivityEvents.h>
 #include <gtest/gtest.h>
+#include <jni.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdint>
+#include <deque>
+#include <ios>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../game-activity/prefab-src/modules/game-activity/src/game-activity/GameActivityEvents_internal.h"
@@ -355,6 +361,519 @@ TEST_F(GameActivityEventsHostTest, MallocFailureOnAnyHistoricalBufferCleansUpWit
     }
 
     GameActivityMotionEvent_destroy(&src);
+}
+
+enum class JniFailOp {
+    kNone,
+    kGetIntArrayRegion,
+    kGetFloatArrayRegion,
+    kGetLongArrayRegion,
+};
+
+// Minimal in-memory JNIEnv fake covering the array-region and exception calls
+// exercised by GameActivityMotionEvent_fromPackedJava.
+class FakePackedJniEnv {
+public:
+    FakePackedJniEnv() {
+        table_.reserved0 = this;
+        table_.GetArrayLength = &FakePackedJniEnv::GetArrayLength;
+        table_.GetIntArrayRegion = &FakePackedJniEnv::GetIntArrayRegion;
+        table_.GetFloatArrayRegion = &FakePackedJniEnv::GetFloatArrayRegion;
+        table_.GetLongArrayRegion = &FakePackedJniEnv::GetLongArrayRegion;
+        table_.ExceptionCheck = &FakePackedJniEnv::ExceptionCheck;
+        table_.ExceptionClear = &FakePackedJniEnv::ExceptionClear;
+        env_.functions = &table_;
+    }
+
+    FakePackedJniEnv(const FakePackedJniEnv&) = delete;
+    FakePackedJniEnv& operator=(const FakePackedJniEnv&) = delete;
+
+    JNIEnv* env() {
+        return &env_;
+    }
+
+    jintArray MakeIntArray(std::vector<jint> values) {
+        FakeArray& entry = arrays_.emplace_back();
+        entry.kind = ArrayKind::kInt;
+        entry.ints = std::move(values);
+        return reinterpret_cast<jintArray>(&entry);
+    }
+
+    jfloatArray MakeFloatArray(std::vector<jfloat> values) {
+        FakeArray& entry = arrays_.emplace_back();
+        entry.kind = ArrayKind::kFloat;
+        entry.floats = std::move(values);
+        return reinterpret_cast<jfloatArray>(&entry);
+    }
+
+    jlongArray MakeLongArray(std::vector<jlong> values) {
+        FakeArray& entry = arrays_.emplace_back();
+        entry.kind = ArrayKind::kLong;
+        entry.longs = std::move(values);
+        return reinterpret_cast<jlongArray>(&entry);
+    }
+
+    void SetFailOp(JniFailOp op) {
+        fail_op_ = op;
+        fail_triggered_ = false;
+    }
+
+    bool fail_triggered() const {
+        return fail_triggered_;
+    }
+
+    int exception_clear_count() const {
+        return exception_clear_count_;
+    }
+
+private:
+    enum class ArrayKind {
+        kInt,
+        kFloat,
+        kLong,
+    };
+
+    struct FakeArray {
+        ArrayKind kind = ArrayKind::kInt;
+        std::vector<jint> ints;
+        std::vector<jfloat> floats;
+        std::vector<jlong> longs;
+    };
+
+    static FakePackedJniEnv* FromEnv(JNIEnv* env) {
+        return static_cast<FakePackedJniEnv*>(env->functions->reserved0);
+    }
+
+    template <typename T, typename ArrayHandle>
+    static void CopyArrayRegion(JNIEnv* env, ArrayHandle array, ArrayKind expected_kind,
+                                JniFailOp op, jsize start, jsize len, T* buf,
+                                const std::vector<T> FakeArray::* member) {
+        FakePackedJniEnv* self = FromEnv(env);
+        EXPECT_EQ(self->pending_exception_, JNI_FALSE) << "JNI region call with pending exception";
+        if (array == nullptr) {
+            ADD_FAILURE() << "Null array passed to Get*ArrayRegion";
+            return;
+        }
+        const auto* entry = reinterpret_cast<const FakeArray*>(array);
+        if (entry->kind != expected_kind) {
+            ADD_FAILURE() << "Mismatched array kind in Get*ArrayRegion";
+            return;
+        }
+        const std::vector<T>& data = entry->*member;
+        if (start < 0 || len < 0 || static_cast<size_t>(start) > data.size() ||
+            static_cast<size_t>(len) > data.size() - static_cast<size_t>(start)) {
+            ADD_FAILURE() << "Out-of-bounds Get*ArrayRegion(" << start << ", " << len
+                          << ") on length " << data.size();
+            return;
+        }
+        if (self->fail_op_ == op) {
+            self->fail_triggered_ = true;
+            self->pending_exception_ = JNI_TRUE;
+            return;
+        }
+        if (len > 0) {
+            std::copy_n(data.data() + start, static_cast<size_t>(len), buf);
+        }
+    }
+
+    static jsize JNICALL GetArrayLength(JNIEnv* env, jarray array) {
+        FakePackedJniEnv* self = FromEnv(env);
+        EXPECT_EQ(self->pending_exception_, JNI_FALSE) << "GetArrayLength with pending exception";
+        if (array == nullptr) {
+            ADD_FAILURE() << "Null array passed to GetArrayLength";
+            return 0;
+        }
+        const auto* entry = reinterpret_cast<const FakeArray*>(array);
+        switch (entry->kind) {
+            case ArrayKind::kInt:
+                return static_cast<jsize>(entry->ints.size());
+            case ArrayKind::kFloat:
+                return static_cast<jsize>(entry->floats.size());
+            case ArrayKind::kLong:
+                return static_cast<jsize>(entry->longs.size());
+        }
+        ADD_FAILURE() << "Unknown array kind in GetArrayLength";
+        return 0;
+    }
+
+    static void JNICALL GetIntArrayRegion(JNIEnv* env, jintArray array, jsize start, jsize len,
+                                          jint* buf) {
+        CopyArrayRegion<jint>(env, array, ArrayKind::kInt, JniFailOp::kGetIntArrayRegion, start,
+                              len, buf, &FakeArray::ints);
+    }
+
+    static void JNICALL GetFloatArrayRegion(JNIEnv* env, jfloatArray array, jsize start, jsize len,
+                                            jfloat* buf) {
+        CopyArrayRegion<jfloat>(env, array, ArrayKind::kFloat, JniFailOp::kGetFloatArrayRegion,
+                                start, len, buf, &FakeArray::floats);
+    }
+
+    static void JNICALL GetLongArrayRegion(JNIEnv* env, jlongArray array, jsize start, jsize len,
+                                           jlong* buf) {
+        CopyArrayRegion<jlong>(env, array, ArrayKind::kLong, JniFailOp::kGetLongArrayRegion, start,
+                               len, buf, &FakeArray::longs);
+    }
+
+    static jboolean JNICALL ExceptionCheck(JNIEnv* env) {
+        return FromEnv(env)->pending_exception_;
+    }
+
+    static void JNICALL ExceptionClear(JNIEnv* env) {
+        FakePackedJniEnv* self = FromEnv(env);
+        ++self->exception_clear_count_;
+        self->pending_exception_ = JNI_FALSE;
+    }
+
+    JNINativeInterface_ table_{};
+    JNIEnv env_{};
+    std::deque<FakeArray> arrays_;
+    JniFailOp fail_op_ = JniFailOp::kNone;
+    bool fail_triggered_ = false;
+    jboolean pending_exception_ = JNI_FALSE;
+    int exception_clear_count_ = 0;
+};
+
+void ExpectMotionEventReset(const GameActivityMotionEvent& event) {
+    EXPECT_EQ(event.pointerCount, 0U);
+    EXPECT_EQ(event.historySize, 0);
+    EXPECT_EQ(event.historicalAxisValues, nullptr);
+    EXPECT_EQ(event.historicalEventTimesMillis, nullptr);
+    EXPECT_EQ(event.historicalEventTimesNanos, nullptr);
+}
+
+TEST_F(GameActivityEventsHostTest, FromPackedJavaUnpacksOverMaxPointersWithStride) {
+    constexpr int kPackedPointers = GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT + 2;
+    constexpr int kStoredPointers = GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT;
+    // 10 * (2 + 4) + 6 * 10 * 4 = 300 floats (> 256) also exercises the heap buffer path.
+    constexpr int kHistorySize = 6;
+    constexpr std::array<int32_t, 4> kActiveAxes = {
+            AMOTION_EVENT_AXIS_X,
+            AMOTION_EVENT_AXIS_Y,
+            AMOTION_EVENT_AXIS_PRESSURE,
+            AMOTION_EVENT_AXIS_TILT,
+    };
+    constexpr uint64_t kActiveMask = (uint64_t{1} << AMOTION_EVENT_AXIS_X) |
+            (uint64_t{1} << AMOTION_EVENT_AXIS_Y) | (uint64_t{1} << AMOTION_EVENT_AXIS_PRESSURE) |
+            (uint64_t{1} << AMOTION_EVENT_AXIS_TILT);
+    constexpr size_t kPtrFloatStride = 2U + kActiveAxes.size();
+
+    GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_PRESSURE);
+    GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_TILT);
+
+    auto expected_raw_x = [](int p) { return static_cast<float>(1000 + p * 10 + 1); };
+    auto expected_raw_y = [](int p) { return static_cast<float>(1000 + p * 10 + 2); };
+    auto expected_curr_axis = [](int p, size_t a) {
+        return static_cast<float>(100 + p * 10 + static_cast<int>(a) + 1) * 0.25f;
+    };
+    auto expected_hist_axis = [](int h, int p, size_t a) {
+        return static_cast<float>((h + 1) * 1000 + p * 20 + static_cast<int>(a) + 3) * 0.5f;
+    };
+    auto find_active_index = [&](int32_t axis) -> int {
+        for (size_t a = 0; a < kActiveAxes.size(); ++a) {
+            if (kActiveAxes[a] == axis) {
+                return static_cast<int>(a);
+            }
+        }
+        return -1;
+    };
+
+    std::vector<jint> raw_ints;
+    raw_ints.reserve(static_cast<size_t>(kPackedPointers) * 2U);
+    for (int p = 0; p < kPackedPointers; ++p) {
+        raw_ints.push_back(p < kStoredPointers ? (50 + p) : (9000 + p));
+        raw_ints.push_back(p < kStoredPointers ? (1 + (p % 4)) : 99);
+    }
+
+    std::vector<jfloat> raw_current_floats;
+    raw_current_floats.reserve(static_cast<size_t>(kPackedPointers) * kPtrFloatStride);
+    for (int p = 0; p < kPackedPointers; ++p) {
+        if (p < kStoredPointers) {
+            raw_current_floats.push_back(expected_raw_x(p));
+            raw_current_floats.push_back(expected_raw_y(p));
+            for (size_t a = 0; a < kActiveAxes.size(); ++a) {
+                raw_current_floats.push_back(expected_curr_axis(p, a));
+            }
+        } else {
+            // Distinct sentinels for dropped pointers 8..9 catch stride mismatches.
+            for (size_t f = 0; f < kPtrFloatStride; ++f) {
+                raw_current_floats.push_back(-10000.0f - static_cast<float>(p * 100 + f));
+            }
+        }
+    }
+
+    std::vector<jfloat> raw_all_floats = raw_current_floats;
+    raw_all_floats.reserve(raw_current_floats.size() +
+                           static_cast<size_t>(kHistorySize) * kPackedPointers *
+                                   kActiveAxes.size());
+    std::vector<jlong> raw_hist_times;
+    raw_hist_times.reserve(static_cast<size_t>(kHistorySize));
+    for (int h = 0; h < kHistorySize; ++h) {
+        raw_hist_times.push_back(5000 + static_cast<jlong>(h) * 17);
+        for (int p = 0; p < kPackedPointers; ++p) {
+            for (size_t a = 0; a < kActiveAxes.size(); ++a) {
+                if (p < kStoredPointers) {
+                    raw_all_floats.push_back(expected_hist_axis(h, p, a));
+                } else {
+                    raw_all_floats.push_back(
+                            -50000.0f -
+                            static_cast<float>(h * 1000 + p * 10 + static_cast<int>(a)));
+                }
+            }
+        }
+    }
+
+    FakePackedJniEnv jni;
+    jintArray packed_ints = jni.MakeIntArray(raw_ints);
+    jfloatArray packed_floats = jni.MakeFloatArray(raw_all_floats);
+    jlongArray packed_hist_times = jni.MakeLongArray(raw_hist_times);
+
+    auto init_poisoned_axes = [](GameActivityMotionEvent* event) {
+        for (int p = 0; p < kStoredPointers; ++p) {
+            std::fill(std::begin(event->pointers[p].axisValues),
+                      std::end(event->pointers[p].axisValues), -777.0f);
+        }
+    };
+
+    auto expect_current_pointers = [&](const GameActivityMotionEvent& event) {
+        for (int p = 0; p < kStoredPointers; ++p) {
+            const GameActivityPointerAxes& ptr = event.pointers[p];
+            EXPECT_EQ(ptr.id, 50 + p);
+            EXPECT_EQ(ptr.toolType, 1 + (p % 4));
+            EXPECT_FLOAT_EQ(ptr.rawX, expected_raw_x(p));
+            EXPECT_FLOAT_EQ(ptr.rawY, expected_raw_y(p));
+            for (int32_t axis = 0; axis < GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT; ++axis) {
+                const int active_idx = find_active_index(axis);
+                const float expected = (active_idx >= 0)
+                        ? expected_curr_axis(p, static_cast<size_t>(active_idx))
+                        : 0.0f;
+                EXPECT_FLOAT_EQ(ptr.axisValues[axis], expected) << "p=" << p << " axis=" << axis;
+            }
+        }
+    };
+
+    // 1. With history (packedPointerCount=10, storedPointerCount=8, historySize=6).
+    {
+        GameActivityMotionEvent event{};
+        ScopedMotionEventDestroy cleanup(&event);
+        init_poisoned_axes(&event);
+
+        ASSERT_TRUE(GameActivityMotionEvent_fromPackedJava(jni.env(), &event, kPackedPointers,
+                                                           kHistorySize, kActiveMask, packed_ints,
+                                                           packed_floats, packed_hist_times));
+        EXPECT_EQ(jni.env()->ExceptionCheck(), JNI_FALSE);
+        ASSERT_EQ(event.pointerCount, static_cast<uint32_t>(kStoredPointers));
+        ASSERT_EQ(event.historySize, kHistorySize);
+        ASSERT_NE(event.historicalAxisValues, nullptr);
+        ASSERT_NE(event.historicalEventTimesMillis, nullptr);
+        ASSERT_NE(event.historicalEventTimesNanos, nullptr);
+
+        SCOPED_TRACE("with history");
+        expect_current_pointers(event);
+
+        for (int h = 0; h < kHistorySize; ++h) {
+            const int64_t expected_ms = 5000 + static_cast<int64_t>(h) * 17;
+            EXPECT_EQ(event.historicalEventTimesMillis[h], expected_ms);
+            EXPECT_EQ(event.historicalEventTimesNanos[h], expected_ms * 1000000LL);
+            for (int p = 0; p < kStoredPointers; ++p) {
+                const size_t base =
+                        (static_cast<size_t>(h) * kStoredPointers + static_cast<size_t>(p)) *
+                        GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+                for (int32_t axis = 0; axis < GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT; ++axis) {
+                    const int active_idx = find_active_index(axis);
+                    const float expected = (active_idx >= 0)
+                            ? expected_hist_axis(h, p, static_cast<size_t>(active_idx))
+                            : 0.0f;
+                    EXPECT_FLOAT_EQ(event.historicalAxisValues[base + axis], expected)
+                            << "h=" << h << " p=" << p << " axis=" << axis;
+                }
+                for (size_t a = 0; a < kActiveAxes.size(); ++a) {
+                    EXPECT_FLOAT_EQ(GameActivityMotionEvent_getHistoricalAxisValue(&event,
+                                                                                   kActiveAxes[a],
+                                                                                   p, h),
+                                    expected_hist_axis(h, p, a));
+                }
+            }
+        }
+    }
+
+    // 2. Without history (packedPointerCount=10, historySize=0, null packedHistTimes).
+    {
+        jfloatArray packed_current_only = jni.MakeFloatArray(raw_current_floats);
+        GameActivityMotionEvent event{};
+        ScopedMotionEventDestroy cleanup(&event);
+        init_poisoned_axes(&event);
+
+        ASSERT_TRUE(GameActivityMotionEvent_fromPackedJava(jni.env(), &event, kPackedPointers, 0,
+                                                           kActiveMask, packed_ints,
+                                                           packed_current_only, nullptr));
+        EXPECT_EQ(jni.env()->ExceptionCheck(), JNI_FALSE);
+        ASSERT_EQ(event.pointerCount, static_cast<uint32_t>(kStoredPointers));
+        EXPECT_EQ(event.historySize, 0);
+        EXPECT_EQ(event.historicalAxisValues, nullptr);
+        EXPECT_EQ(event.historicalEventTimesMillis, nullptr);
+        EXPECT_EQ(event.historicalEventTimesNanos, nullptr);
+
+        SCOPED_TRACE("without history");
+        expect_current_pointers(event);
+    }
+}
+
+TEST_F(GameActivityEventsHostTest, ActiveAxesMaskFiltersPureTouchscreenButNotStylusTouchscreen) {
+    constexpr std::array<int32_t, 11> kTouchscreenAxes = {
+            AMOTION_EVENT_AXIS_X,           AMOTION_EVENT_AXIS_Y,
+            AMOTION_EVENT_AXIS_PRESSURE,    AMOTION_EVENT_AXIS_SIZE,
+            AMOTION_EVENT_AXIS_TOUCH_MAJOR, AMOTION_EVENT_AXIS_TOUCH_MINOR,
+            AMOTION_EVENT_AXIS_TOOL_MAJOR,  AMOTION_EVENT_AXIS_TOOL_MINOR,
+            AMOTION_EVENT_AXIS_ORIENTATION, AMOTION_EVENT_AXIS_DISTANCE,
+            AMOTION_EVENT_AXIS_TILT,
+    };
+    // Disabled touchscreen axes must stay excluded (mask &= kTouchscreenAxesMask, not =).
+    EXPECT_EQ(GameActivityEvents_getActiveAxesMaskForSource(AINPUT_SOURCE_TOUCHSCREEN),
+              (uint64_t{1} << AMOTION_EVENT_AXIS_X) | (uint64_t{1} << AMOTION_EVENT_AXIS_Y));
+    uint64_t expected_touch_mask = 0;
+    for (int32_t axis : kTouchscreenAxes) {
+        GameActivityPointerAxes_enableAxis(axis);
+        expected_touch_mask |= (uint64_t{1} << axis);
+    }
+    constexpr uint64_t kNonTouchAxisBit = uint64_t{1} << AMOTION_EVENT_AXIS_Z;
+    GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_Z);
+
+    const uint64_t touch_mask =
+            GameActivityEvents_getActiveAxesMaskForSource(AINPUT_SOURCE_TOUCHSCREEN);
+    EXPECT_EQ(touch_mask, expected_touch_mask);
+    EXPECT_NE(touch_mask & (uint64_t{1} << AMOTION_EVENT_AXIS_DISTANCE), 0U);
+    EXPECT_NE(touch_mask & (uint64_t{1} << AMOTION_EVENT_AXIS_TILT), 0U);
+    EXPECT_EQ(touch_mask & kNonTouchAxisBit, 0U);
+
+    constexpr int32_t kTouchStylusSource = AINPUT_SOURCE_TOUCHSCREEN | AINPUT_SOURCE_STYLUS;
+    static_assert(kTouchStylusSource == 0x00005002);
+    const uint64_t touch_stylus_mask =
+            GameActivityEvents_getActiveAxesMaskForSource(kTouchStylusSource);
+    EXPECT_EQ(touch_stylus_mask, expected_touch_mask | kNonTouchAxisBit);
+}
+
+TEST_F(GameActivityEventsHostTest, FromPackedJavaRejectsNullAndUndersizedArrays) {
+    constexpr uint64_t kMask =
+            (uint64_t{1} << AMOTION_EVENT_AXIS_X) | (uint64_t{1} << AMOTION_EVENT_AXIS_Y);
+    FakePackedJniEnv jni;
+
+    auto expect_rejected = [&](const char* label, int packed_pointers, int history_size,
+                               jintArray ints, jfloatArray floats, jlongArray hist_times) {
+        SCOPED_TRACE(label);
+        GameActivityMotionEvent event{};
+        event.pointerCount = 5;
+        event.historySize = 2;
+        ScopedMotionEventDestroy cleanup(&event);
+
+        EXPECT_FALSE(GameActivityMotionEvent_fromPackedJava(jni.env(), &event, packed_pointers,
+                                                            history_size, kMask, ints, floats,
+                                                            hist_times));
+        ExpectMotionEventReset(event);
+        EXPECT_EQ(jni.env()->ExceptionCheck(), JNI_FALSE);
+    };
+
+    // packedPointerCount=2, historySize=0: needInts=4, needFloats=2*(2+2)=8.
+    jintArray ints_4 = jni.MakeIntArray(std::vector<jint>(4, 0));
+    jintArray ints_3 = jni.MakeIntArray(std::vector<jint>(3, 0));
+    jfloatArray floats_8 = jni.MakeFloatArray(std::vector<jfloat>(8, 0.0f));
+    jfloatArray floats_7 = jni.MakeFloatArray(std::vector<jfloat>(7, 0.0f));
+    expect_rejected("null packedInts", 2, 0, nullptr, floats_8, nullptr);
+    expect_rejected("short packedInts", 2, 0, ints_3, floats_8, nullptr);
+    expect_rejected("null packedFloats no history", 2, 0, ints_4, nullptr, nullptr);
+    expect_rejected("short packedFloats no history", 2, 0, ints_4, floats_7, nullptr);
+
+    // packedPointerCount=2, historySize=3: needInts=4, needFloats=8+3*2*2=20, needTimes=3.
+    jfloatArray floats_20 = jni.MakeFloatArray(std::vector<jfloat>(20, 0.0f));
+    jfloatArray floats_19 = jni.MakeFloatArray(std::vector<jfloat>(19, 0.0f));
+    jlongArray times_3 = jni.MakeLongArray(std::vector<jlong>(3, 0));
+    jlongArray times_2 = jni.MakeLongArray(std::vector<jlong>(2, 0));
+    expect_rejected("null packedFloats with history", 2, 3, ints_4, nullptr, times_3);
+    expect_rejected("short packedFloats with history", 2, 3, ints_4, floats_19, times_3);
+    expect_rejected("null packedHistTimes", 2, 3, ints_4, floats_20, nullptr);
+    expect_rejected("short packedHistTimes", 2, 3, ints_4, floats_20, times_2);
+
+    // packedPointerCount=10 (> 8): must validate against packedPointerCount, not 8.
+    constexpr int kOverPointers = GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT + 2;
+    jintArray ints_20 = jni.MakeIntArray(std::vector<jint>(20, 0));
+    jintArray ints_16 = jni.MakeIntArray(std::vector<jint>(16, 0));
+    jintArray ints_19 = jni.MakeIntArray(std::vector<jint>(19, 0));
+    jfloatArray floats_40 = jni.MakeFloatArray(std::vector<jfloat>(40, 0.0f));
+    jfloatArray floats_32 = jni.MakeFloatArray(std::vector<jfloat>(32, 0.0f));
+    jfloatArray floats_39 = jni.MakeFloatArray(std::vector<jfloat>(39, 0.0f));
+    expect_rejected("over-max packedInts sized for storedPointerCount", kOverPointers, 0, ints_16,
+                    floats_40, nullptr);
+    expect_rejected("over-max packedInts short by 1", kOverPointers, 0, ints_19, floats_40,
+                    nullptr);
+    expect_rejected("over-max packedFloats sized for storedPointerCount", kOverPointers, 0, ints_20,
+                    floats_32, nullptr);
+    expect_rejected("over-max packedFloats short by 1", kOverPointers, 0, ints_20, floats_39,
+                    nullptr);
+
+    // packedPointerCount=10, historySize=2: needFloats=40+2*10*2=80.
+    jfloatArray floats_72 = jni.MakeFloatArray(std::vector<jfloat>(72, 0.0f));
+    jfloatArray floats_79 = jni.MakeFloatArray(std::vector<jfloat>(79, 0.0f));
+    expect_rejected("over-max history packedFloats sized for storedPointerCount", kOverPointers, 2,
+                    ints_20, floats_72, times_2);
+    expect_rejected("over-max history packedFloats short by 1", kOverPointers, 2, ints_20,
+                    floats_79, times_2);
+}
+
+TEST_F(GameActivityEventsHostTest, FromPackedJavaRejectsInvalidMaskBits) {
+    static_assert(GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT < 64);
+    constexpr std::array<uint64_t, 3> kInvalidMasks = {
+            uint64_t{1} << GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT,
+            uint64_t{1} << 63,
+            (uint64_t{1} << AMOTION_EVENT_AXIS_X) |
+                    (uint64_t{1} << GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT),
+    };
+
+    FakePackedJniEnv jni;
+    jintArray ints = jni.MakeIntArray(std::vector<jint>(2, 0));
+    jfloatArray floats = jni.MakeFloatArray(std::vector<jfloat>(4, 0.0f));
+
+    for (uint64_t mask : kInvalidMasks) {
+        SCOPED_TRACE(::testing::Message() << "mask=0x" << std::hex << mask);
+        GameActivityMotionEvent event{};
+        event.pointerCount = 5;
+        event.historySize = 2;
+        ScopedMotionEventDestroy cleanup(&event);
+
+        EXPECT_FALSE(GameActivityMotionEvent_fromPackedJava(jni.env(), &event, 1, 0, mask, ints,
+                                                            floats, nullptr));
+        ExpectMotionEventReset(event);
+        EXPECT_EQ(jni.env()->ExceptionCheck(), JNI_FALSE);
+    }
+}
+
+TEST_F(GameActivityEventsHostTest, FromPackedJavaDestroysHistoryAndPreservesPendingJniException) {
+    constexpr uint64_t kMask =
+            (uint64_t{1} << AMOTION_EVENT_AXIS_X) | (uint64_t{1} << AMOTION_EVENT_AXIS_Y);
+    constexpr std::array<std::pair<const char*, JniFailOp>, 3> kCases = {{
+            {"GetIntArrayRegion", JniFailOp::kGetIntArrayRegion},
+            {"GetFloatArrayRegion", JniFailOp::kGetFloatArrayRegion},
+            {"GetLongArrayRegion", JniFailOp::kGetLongArrayRegion},
+    }};
+
+    for (const auto& [label, fail_op] : kCases) {
+        SCOPED_TRACE(label);
+        FakePackedJniEnv jni;
+        // packedPointerCount=2, historySize=2: needInts=4, needFloats=2*4+2*2*2=16, needTimes=2.
+        jintArray ints = jni.MakeIntArray(std::vector<jint>(4, 0));
+        jfloatArray floats = jni.MakeFloatArray(std::vector<jfloat>(16, 0.0f));
+        jlongArray hist_times = jni.MakeLongArray(std::vector<jlong>(2, 100));
+        jni.SetFailOp(fail_op);
+
+        GameActivityMotionEvent event{};
+        event.pointerCount = 5;
+        ScopedMotionEventDestroy cleanup(&event);
+
+        EXPECT_FALSE(GameActivityMotionEvent_fromPackedJava(jni.env(), &event, 2, 2, kMask, ints,
+                                                            floats, hist_times));
+        EXPECT_TRUE(jni.fail_triggered());
+        ExpectMotionEventReset(event);
+        EXPECT_EQ(jni.env()->ExceptionCheck(), JNI_TRUE);
+        EXPECT_EQ(jni.exception_clear_count(), 0);
+    }
 }
 
 } // namespace

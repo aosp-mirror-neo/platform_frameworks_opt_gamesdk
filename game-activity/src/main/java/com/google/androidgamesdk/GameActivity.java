@@ -27,6 +27,7 @@ import android.os.Build;
 import android.os.Build.VERSION;
 import android.os.Build.VERSION_CODES;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.util.Log;
@@ -210,6 +211,118 @@ public class GameActivity extends AppCompatActivity implements SurfaceHolder.Cal
     static private GameActivity nativeHandleOwner = null;
     static private long nativeHandle = 0;
 
+    // Reusable UI-thread scratch buffers to avoid per-event allocations during JNI packing.
+    // Re-entering onTouchEventNative from a native onTouchEvent callback on the main thread is
+    // safe because C++ copies all packed array regions before invoking the callback.
+    private static final class MotionEventScratch {
+        final MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
+        int[] ints = new int[0];
+        float[] floats = new float[0];
+        long[] histTimes = new long[0];
+
+        void ensureCapacity(int needInts, int needFloats, int needHistTimes) {
+            if (needInts > ints.length) {
+                ints = new int[Math.max(needInts, 16)];
+            }
+            if (needFloats > floats.length) {
+                int grown = (floats.length > Integer.MAX_VALUE / 2)
+                        ? Integer.MAX_VALUE
+                        : Math.max(floats.length * 2, 256);
+                floats = new float[Math.max(needFloats, grown)];
+            }
+            if (needHistTimes > histTimes.length) {
+                int grown = (histTimes.length > Integer.MAX_VALUE / 2)
+                        ? Integer.MAX_VALUE
+                        : Math.max(histTimes.length * 2, 16);
+                histTimes = new long[Math.max(needHistTimes, grown)];
+            }
+        }
+    }
+
+    private static MotionEventScratch sMainThreadMotionScratch = null;
+
+    private static MotionEventScratch obtainMotionEventScratch() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (sMainThreadMotionScratch == null) {
+                sMainThreadMotionScratch = new MotionEventScratch();
+            }
+            return sMainThreadMotionScratch;
+        }
+        return new MotionEventScratch();
+    }
+
+    private static float readAxisFromPointerCoords(MotionEvent.PointerCoords coords, int axis) {
+        switch (axis) {
+            case MotionEvent.AXIS_X:
+                return coords.x;
+            case MotionEvent.AXIS_Y:
+                return coords.y;
+            case MotionEvent.AXIS_PRESSURE:
+                return coords.pressure;
+            case MotionEvent.AXIS_SIZE:
+                return coords.size;
+            case MotionEvent.AXIS_TOUCH_MAJOR:
+                return coords.touchMajor;
+            case MotionEvent.AXIS_TOUCH_MINOR:
+                return coords.touchMinor;
+            case MotionEvent.AXIS_TOOL_MAJOR:
+                return coords.toolMajor;
+            case MotionEvent.AXIS_TOOL_MINOR:
+                return coords.toolMinor;
+            case MotionEvent.AXIS_ORIENTATION:
+                return coords.orientation;
+            default:
+                return coords.getAxisValue(axis);
+        }
+    }
+
+    /**
+     * Packs pointer IDs, tool types, raw coordinates, active axis values, and historical samples
+     * into pre-allocated arrays before crossing JNI.
+     */
+    static void extractMotionEventData(MotionEvent event, int pointerCount, int historySize,
+            long activeAxesMask, int[] outInts, float[] outFloats, long[] outHistTimes) {
+        extractMotionEventData(event, pointerCount, historySize, activeAxesMask,
+                obtainMotionEventScratch().coords, outInts, outFloats, outHistTimes);
+    }
+
+    private static void extractMotionEventData(MotionEvent event, int pointerCount, int historySize,
+            long activeAxesMask, MotionEvent.PointerCoords coords, int[] outInts, float[] outFloats,
+            long[] outHistTimes) {
+        final boolean hasRawXY = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+        int intIdx = 0;
+        int floatIdx = 0;
+        for (int i = 0; i < pointerCount; ++i) {
+            outInts[intIdx++] = event.getPointerId(i);
+            outInts[intIdx++] = event.getToolType(i);
+            outFloats[floatIdx++] = hasRawXY ? event.getRawX(i) : 0f;
+            outFloats[floatIdx++] = hasRawXY ? event.getRawY(i) : 0f;
+            if (activeAxesMask != 0L) {
+                event.getPointerCoords(i, coords);
+                long mask = activeAxesMask;
+                while (mask != 0L) {
+                    int axis = Long.numberOfTrailingZeros(mask);
+                    mask &= mask - 1L;
+                    outFloats[floatIdx++] = readAxisFromPointerCoords(coords, axis);
+                }
+            }
+        }
+        for (int h = 0; h < historySize; ++h) {
+            outHistTimes[h] = event.getHistoricalEventTime(h);
+            if (activeAxesMask != 0L) {
+                for (int i = 0; i < pointerCount; ++i) {
+                    event.getHistoricalPointerCoords(i, h, coords);
+                    long mask = activeAxesMask;
+                    while (mask != 0L) {
+                        int axis = Long.numberOfTrailingZeros(mask);
+                        mask &= mask - 1L;
+                        outFloats[floatIdx++] = readAxisFromPointerCoords(coords, axis);
+                    }
+                }
+            }
+        }
+    }
+
     private SurfaceHolder mCurSurfaceHolder;
 
     protected final int[] mLocation = new int[2];
@@ -251,10 +364,58 @@ public class GameActivity extends AppCompatActivity implements SurfaceHolder.Cal
 
     protected native void onSurfaceDestroyedNative(long handle);
 
-    protected native boolean onTouchEventNative(long handle, MotionEvent motionEvent,
-            int pointerCount, int historySize, int deviceId, int source, int action, long eventTime,
-            long downTime, int flags, int metaState, int actionButton, int buttonState,
-            int classification, int edgeFlags, float precisionX, float precisionY);
+    protected boolean onTouchEventNative(long handle, MotionEvent motionEvent, int pointerCount,
+            int historySize, int deviceId, int source, int action, long eventTime, long downTime,
+            int flags, int metaState, int actionButton, int buttonState, int classification,
+            int edgeFlags, float precisionX, float precisionY) {
+        if (handle == 0) {
+            return false;
+        }
+        final int packedPointerCount = (motionEvent != null)
+                ? Math.max(0, Math.min(pointerCount, motionEvent.getPointerCount()))
+                : 0;
+        final int packedHistorySize = (packedPointerCount > 0)
+                ? Math.max(0, Math.min(historySize, motionEvent.getHistorySize()))
+                : 0;
+        if (packedPointerCount == 0) {
+            return onBatchedTouchEventNative(handle, 0, 0, deviceId, source, action, eventTime,
+                    downTime, flags, metaState, actionButton, buttonState, classification,
+                    edgeFlags, precisionX, precisionY, 0L, null, null, null);
+        }
+        final long activeAxesMask = getActiveAxesMaskNative(source);
+        final int activeAxisCount = Long.bitCount(activeAxesMask);
+        final long needIntsLong = (long) packedPointerCount * 2L;
+        final long currentFloatsLong = (long) packedPointerCount * (2L + activeAxisCount);
+        final long histSamplesLong = (long) packedHistorySize * packedPointerCount;
+        if (needIntsLong > Integer.MAX_VALUE || currentFloatsLong > Integer.MAX_VALUE
+                || (activeAxisCount > 0
+                        && histSamplesLong
+                                > (Integer.MAX_VALUE - currentFloatsLong) / activeAxisCount)) {
+            Log.e(LOG_TAG,
+                    "MotionEvent packed buffer size overflow (pointers=" + packedPointerCount
+                            + ", history=" + packedHistorySize + ", axes=" + activeAxisCount
+                            + ")");
+            return false;
+        }
+        final int needFloats = (int) (currentFloatsLong + histSamplesLong * activeAxisCount);
+        final MotionEventScratch scratch = obtainMotionEventScratch();
+        scratch.ensureCapacity((int) needIntsLong, needFloats, packedHistorySize);
+        final long[] histTimes = packedHistorySize > 0 ? scratch.histTimes : null;
+        extractMotionEventData(motionEvent, packedPointerCount, packedHistorySize, activeAxesMask,
+                scratch.coords, scratch.ints, scratch.floats, histTimes);
+        return onBatchedTouchEventNative(handle, packedPointerCount, packedHistorySize, deviceId,
+                source, action, eventTime, downTime, flags, metaState, actionButton, buttonState,
+                classification, edgeFlags, precisionX, precisionY, activeAxesMask, scratch.ints,
+                scratch.floats, histTimes);
+    }
+
+    native long getActiveAxesMaskNative(int source);
+
+    native boolean onBatchedTouchEventNative(long handle, int packedPointerCount, int historySize,
+            int deviceId, int source, int action, long eventTime, long downTime, int flags,
+            int metaState, int actionButton, int buttonState, int classification, int edgeFlags,
+            float precisionX, float precisionY, long activeAxesMask, int[] packedInts,
+            float[] packedFloats, long[] packedHistTimes);
 
     protected native boolean onKeyDownNative(long handle, KeyEvent keyEvent);
 

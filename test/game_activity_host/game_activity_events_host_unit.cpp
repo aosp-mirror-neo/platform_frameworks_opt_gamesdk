@@ -22,15 +22,32 @@
 #include <sys/system_properties.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include "../../game-activity/prefab-src/modules/game-activity/src/game-activity/GameActivityEvents_internal.h"
 #include "system_utils.h"
 
 extern "C" void* game_activity_host_malloc(size_t size);
 
+static void* game_activity_host_calloc(size_t count, size_t size) {
+    if (size != 0 && count > SIZE_MAX / size) {
+        return nullptr;
+    }
+    const size_t total = count * size;
+    void* ptr = game_activity_host_malloc(total);
+    if (ptr != nullptr) {
+        memset(ptr, 0, total);
+    }
+    return ptr;
+}
+
 #define malloc(sz) game_activity_host_malloc((sz))
+#define calloc(n, sz) game_activity_host_calloc((n), (sz))
 #include "../../game-activity/prefab-src/modules/game-activity/src/game-activity/GameActivityEvents.cpp"
+#undef calloc
 #undef malloc
 
 extern "C" bool game_activity_events_host_alloc_historical_buffers(GameActivityMotionEvent* event,

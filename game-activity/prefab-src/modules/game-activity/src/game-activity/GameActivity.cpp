@@ -1164,12 +1164,21 @@ extern "C" int GameActivity_getLocaleVariant(char* dst, size_t dst_size, GameAct
     return copyStringIfFits(dst, dst_size, gConfiguration.locales[localeIdx].variant);
 }
 
-static bool onTouchEvent_native(JNIEnv* env, jobject javaGameActivity, jlong handle,
-                                jobject motionEvent, int pointerCount, int historySize,
-                                int deviceId, int source, int action, int64_t eventTime,
-                                int64_t downTime, int flags, int metaState, int actionButton,
-                                int buttonState, int classification, int edgeFlags,
-                                float precisionX, float precisionY) {
+static jlong getActiveAxesMask_native(JNIEnv* env, jobject javaGameActivity, jint source) {
+    (void)env;
+    (void)javaGameActivity;
+    return static_cast<jlong>(GameActivityEvents_getActiveAxesMaskForSource(source));
+}
+
+static bool onBatchedTouchEvent_native(JNIEnv* env, jobject javaGameActivity, jlong handle,
+                                       jint packedPointerCount, jint historySize, jint deviceId,
+                                       jint source, jint action, jlong eventTime, jlong downTime,
+                                       jint flags, jint metaState, jint actionButton,
+                                       jint buttonState, jint classification, jint edgeFlags,
+                                       jfloat precisionX, jfloat precisionY, jlong activeAxesMask,
+                                       jintArray packedInts, jfloatArray packedFloats,
+                                       jlongArray packedHistTimes) {
+    (void)javaGameActivity;
     if (handle == 0) return false;
     NativeCode* code = (NativeCode*)handle;
     if (code->callbacks.onTouchEvent == nullptr) return false;
@@ -1194,7 +1203,11 @@ static bool onTouchEvent_native(JNIEnv* env, jobject javaGameActivity, jlong han
     c_event.precisionX = precisionX;
     c_event.precisionY = precisionY;
 
-    GameActivityMotionEvent_fromJava(env, motionEvent, &c_event, pointerCount, historySize);
+    if (!GameActivityMotionEvent_fromPackedJava(env, &c_event, packedPointerCount, historySize,
+                                                static_cast<uint64_t>(activeAxesMask), packedInts,
+                                                packedFloats, packedHistTimes)) {
+        return false;
+    }
     bool handled = code->callbacks.onTouchEvent(code, &c_event);
     GameActivityMotionEvent_destroy(&c_event);
     return handled;
@@ -1328,8 +1341,9 @@ static const JNINativeMethod g_methods[] = {
         {"onSurfaceRedrawNeededNative", "(JLandroid/view/Surface;)V",
          (void*)onSurfaceRedrawNeeded_native},
         {"onSurfaceDestroyedNative", "(J)V", (void*)onSurfaceDestroyed_native},
-        {"onTouchEventNative", "(JLandroid/view/MotionEvent;IIIIIJJIIIIIIFF)Z",
-         (void*)onTouchEvent_native},
+        {"getActiveAxesMaskNative", "(I)J", (void*)getActiveAxesMask_native},
+        {"onBatchedTouchEventNative", "(JIIIIIJJIIIIIIFFJ[I[F[J)Z",
+         (void*)onBatchedTouchEvent_native},
         {"onKeyDownNative", "(JLandroid/view/KeyEvent;)Z", (void*)onKeyDown_native},
         {"onKeyUpNative", "(JLandroid/view/KeyEvent;)Z", (void*)onKeyUp_native},
         {"onTextInputEventNative", "(JLcom/google/androidgamesdk/gametextinput/State;)V",

@@ -35,6 +35,7 @@ import android.content.res.Configuration;
 import android.graphics.PixelFormat;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -382,6 +383,193 @@ public class GameActivityUnitTest {
         recreated.destroy();
     }
 
+    @Test
+    public void extractMotionEventData_packsMultiPointerTouchscreenAndHistory() {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[2];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 3;
+        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        props[1] = new MotionEvent.PointerProperties();
+        props[1].id = 7;
+        props[1].toolType = MotionEvent.TOOL_TYPE_STYLUS;
+
+        MotionEvent.PointerCoords[] histCoords = new MotionEvent.PointerCoords[2];
+        histCoords[0] = new MotionEvent.PointerCoords();
+        histCoords[0].x = 10f;
+        histCoords[0].y = 20f;
+        histCoords[0].pressure = 0.5f;
+        histCoords[1] = new MotionEvent.PointerCoords();
+        histCoords[1].x = 30f;
+        histCoords[1].y = 40f;
+        histCoords[1].pressure = 0.75f;
+
+        MotionEvent.PointerCoords[] curCoords = new MotionEvent.PointerCoords[2];
+        curCoords[0] = new MotionEvent.PointerCoords();
+        curCoords[0].x = 15f;
+        curCoords[0].y = 25f;
+        curCoords[0].pressure = 0.8f;
+        curCoords[1] = new MotionEvent.PointerCoords();
+        curCoords[1].x = 35f;
+        curCoords[1].y = 45f;
+        curCoords[1].pressure = 0.9f;
+
+        MotionEvent event = MotionEvent.obtain(100L, 110L, MotionEvent.ACTION_MOVE, 2, props,
+                histCoords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        event.addBatch(120L, curCoords, 0);
+
+        long mask = (1L << MotionEvent.AXIS_X) | (1L << MotionEvent.AXIS_Y)
+                | (1L << MotionEvent.AXIS_PRESSURE);
+        int[] outInts = new int[4];
+        float[] outFloats = new float[2 * (2 + 3) + 1 * 2 * 3];
+        long[] outHistTimes = new long[1];
+
+        GameActivity.extractMotionEventData(event, 2, 1, mask, outInts, outFloats, outHistTimes);
+
+        assertArrayEquals(
+                new int[] {3, MotionEvent.TOOL_TYPE_FINGER, 7, MotionEvent.TOOL_TYPE_STYLUS},
+                outInts);
+        assertEquals(15f, outFloats[2], 0.001f);
+        assertEquals(25f, outFloats[3], 0.001f);
+        assertEquals(0.8f, outFloats[4], 0.001f);
+        assertEquals(35f, outFloats[7], 0.001f);
+        assertEquals(45f, outFloats[8], 0.001f);
+        assertEquals(0.9f, outFloats[9], 0.001f);
+        assertEquals(110L, outHistTimes[0]);
+        assertEquals(10f, outFloats[10], 0.001f);
+        assertEquals(20f, outFloats[11], 0.001f);
+        assertEquals(0.5f, outFloats[12], 0.001f);
+        assertEquals(30f, outFloats[13], 0.001f);
+        assertEquals(40f, outFloats[14], 0.001f);
+        assertEquals(0.75f, outFloats[15], 0.001f);
+        event.recycle();
+    }
+
+    @Test
+    public void extractMotionEventData_packsExtendedGamepadAxesAndZeroHistory() {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_UNKNOWN;
+
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].x = -0.5f;
+        coords[0].y = 0.25f;
+        coords[0].setAxisValue(MotionEvent.AXIS_HAT_X, -1.0f);
+        coords[0].setAxisValue(MotionEvent.AXIS_LTRIGGER, 0.6f);
+
+        MotionEvent event = MotionEvent.obtain(200L, 200L, MotionEvent.ACTION_MOVE, 1, props,
+                coords, 0, 0, 1f, 1f, 1, 0, InputDevice.SOURCE_JOYSTICK, 0);
+
+        long mask = (1L << MotionEvent.AXIS_X) | (1L << MotionEvent.AXIS_Y)
+                | (1L << MotionEvent.AXIS_HAT_X) | (1L << MotionEvent.AXIS_LTRIGGER);
+        int[] outInts = new int[2];
+        float[] outFloats = new float[2 + 4];
+
+        GameActivity.extractMotionEventData(event, 1, 0, mask, outInts, outFloats, null);
+
+        assertEquals(0, outInts[0]);
+        assertEquals(-0.5f, outFloats[2], 0.001f);
+        assertEquals(0.25f, outFloats[3], 0.001f);
+        assertEquals(-1.0f, outFloats[4], 0.001f);
+        assertEquals(0.6f, outFloats[5], 0.001f);
+        event.recycle();
+    }
+
+    @Test
+    public void processMotionEvent_usesBatchedPathAndPreservesTiltAndDistance() {
+        FakeNativeGameActivity.resetSharedLog();
+        ActivityController<FakeNativeGameActivity> controller =
+                buildFakeActivity().create().start().resume();
+        FakeNativeGameActivity instance = controller.get();
+        long handle = instance.getGameActivityNativeHandle();
+
+        long mask = (1L << MotionEvent.AXIS_X) | (1L << MotionEvent.AXIS_Y)
+                | (1L << MotionEvent.AXIS_PRESSURE) | (1L << MotionEvent.AXIS_DISTANCE)
+                | (1L << MotionEvent.AXIS_TILT);
+        instance.activeAxesMaskToReturn = mask;
+
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 5;
+        props[0].toolType = MotionEvent.TOOL_TYPE_STYLUS;
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].x = 123.5f;
+        coords[0].y = 456.25f;
+        coords[0].pressure = 0.7f;
+        coords[0].setAxisValue(MotionEvent.AXIS_DISTANCE, 4.5f);
+        coords[0].setAxisValue(MotionEvent.AXIS_TILT, 0.35f);
+
+        MotionEvent singleTouch = MotionEvent.obtain(10L, 20L, MotionEvent.ACTION_MOVE, 1, props,
+                coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        assertTrue(instance.processMotionEvent(singleTouch));
+        assertTrue(FakeNativeGameActivity.SHARED_LOG.contains("touch:" + handle));
+        assertEquals(InputDevice.SOURCE_TOUCHSCREEN, instance.lastMaskQuerySource);
+        assertEquals(1, instance.lastBatchedPointerCount);
+        assertEquals(0, instance.lastBatchedHistorySize);
+        assertEquals(mask, instance.lastBatchedActiveAxesMask);
+        assertEquals(5, instance.lastBatchedInts[0]);
+        assertEquals(MotionEvent.TOOL_TYPE_STYLUS, instance.lastBatchedInts[1]);
+        assertEquals(123.5f, instance.lastBatchedFloats[2], 0.001f);
+        assertEquals(456.25f, instance.lastBatchedFloats[3], 0.001f);
+        assertEquals(0.7f, instance.lastBatchedFloats[4], 0.001f);
+        assertEquals(4.5f, instance.lastBatchedFloats[5], 0.001f);
+        assertEquals(0.35f, instance.lastBatchedFloats[6], 0.001f);
+        org.junit.Assert.assertNull(instance.lastBatchedHistTimes);
+
+        // Direct onTouchEventNative with handle == 0 returns false without calling native.
+        FakeNativeGameActivity.SHARED_LOG.clear();
+        assertFalse(instance.onTouchEventNative(0L, singleTouch, 1, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.ACTION_MOVE, 20L, 10L, 0, 0, 0, 0, 0, 0,
+                1f, 1f));
+        assertTrue(FakeNativeGameActivity.SHARED_LOG.isEmpty());
+
+        // Zero pointerCount skips packing and passes null arrays.
+        assertTrue(instance.onTouchEventNative(handle, singleTouch, 0, 1, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.ACTION_MOVE, 20L, 10L, 0, 0, 0, 0, 0, 0,
+                1f, 1f));
+        assertEquals(0, instance.lastBatchedPointerCount);
+        assertEquals(0, instance.lastBatchedHistorySize);
+        assertEquals(0L, instance.lastBatchedActiveAxesMask);
+        org.junit.Assert.assertNull(instance.lastBatchedInts);
+        org.junit.Assert.assertNull(instance.lastBatchedFloats);
+        org.junit.Assert.assertNull(instance.lastBatchedHistTimes);
+        singleTouch.recycle();
+
+        // Multi-pointer with history routes through the same batched downcall.
+        MotionEvent.PointerProperties[] twoProps = new MotionEvent.PointerProperties[2];
+        twoProps[0] = props[0];
+        twoProps[1] = new MotionEvent.PointerProperties();
+        twoProps[1].id = 6;
+        twoProps[1].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords[] twoCoords = new MotionEvent.PointerCoords[2];
+        twoCoords[0] = coords[0];
+        twoCoords[1] = coords[0];
+        MotionEvent batchedTouch = MotionEvent.obtain(10L, 30L, MotionEvent.ACTION_MOVE, 2,
+                twoProps, twoCoords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        batchedTouch.addBatch(40L, twoCoords, 0);
+        assertTrue(instance.processMotionEvent(batchedTouch));
+        assertEquals(2, instance.lastBatchedPointerCount);
+        assertEquals(1, instance.lastBatchedHistorySize);
+        assertEquals(30L, instance.lastBatchedHistTimes[0]);
+        batchedTouch.recycle();
+
+        // Non-touchscreen sources query their own active-axis mask via the same path.
+        long gamepadMask = (1L << MotionEvent.AXIS_X) | (1L << MotionEvent.AXIS_HAT_X);
+        instance.activeAxesMaskToReturn = gamepadMask;
+        coords[0].setAxisValue(MotionEvent.AXIS_HAT_X, -1.0f);
+        MotionEvent joystick = MotionEvent.obtain(10L, 45L, MotionEvent.ACTION_MOVE, 1, props,
+                coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_JOYSTICK, 0);
+        assertTrue(instance.processMotionEvent(joystick));
+        assertEquals(InputDevice.SOURCE_JOYSTICK, instance.lastMaskQuerySource);
+        assertEquals(gamepadMask, instance.lastBatchedActiveAxesMask);
+        assertEquals(-1.0f, instance.lastBatchedFloats[3], 0.001f);
+        joystick.recycle();
+
+        controller.pause().stop().destroy();
+    }
+
     public static class FakeNativeGameActivity extends GameActivity {
         private static final AtomicLong NEXT_HANDLE = new AtomicLong(100L);
         static final List<String> SHARED_LOG = new ArrayList<>();
@@ -389,6 +577,14 @@ public class GameActivityUnitTest {
         Runnable onTerminateHook;
         byte[] savedStateToReturn;
         byte[] lastRestoredSavedState;
+        long activeAxesMaskToReturn = (1L << MotionEvent.AXIS_X) | (1L << MotionEvent.AXIS_Y);
+        int lastMaskQuerySource;
+        int lastBatchedPointerCount = -1;
+        int lastBatchedHistorySize = -1;
+        long lastBatchedActiveAxesMask;
+        int[] lastBatchedInts;
+        float[] lastBatchedFloats;
+        long[] lastBatchedHistTimes;
 
         static void resetSharedLog() {
             SHARED_LOG.clear();
@@ -470,10 +666,23 @@ public class GameActivityUnitTest {
         }
 
         @Override
-        protected boolean onTouchEventNative(long handle, MotionEvent motionEvent, int pointerCount,
-                int historySize, int deviceId, int source, int action, long eventTime,
-                long downTime, int flags, int metaState, int actionButton, int buttonState,
-                int classification, int edgeFlags, float precisionX, float precisionY) {
+        long getActiveAxesMaskNative(int source) {
+            lastMaskQuerySource = source;
+            return activeAxesMaskToReturn;
+        }
+
+        @Override
+        boolean onBatchedTouchEventNative(long handle, int packedPointerCount, int historySize,
+                int deviceId, int source, int action, long eventTime, long downTime, int flags,
+                int metaState, int actionButton, int buttonState, int classification, int edgeFlags,
+                float precisionX, float precisionY, long activeAxesMask, int[] packedInts,
+                float[] packedFloats, long[] packedHistTimes) {
+            lastBatchedPointerCount = packedPointerCount;
+            lastBatchedHistorySize = historySize;
+            lastBatchedActiveAxesMask = activeAxesMask;
+            lastBatchedInts = packedInts != null ? packedInts.clone() : null;
+            lastBatchedFloats = packedFloats != null ? packedFloats.clone() : null;
+            lastBatchedHistTimes = packedHistTimes != null ? packedHistTimes.clone() : null;
             SHARED_LOG.add("touch:" + handle);
             return true;
         }
