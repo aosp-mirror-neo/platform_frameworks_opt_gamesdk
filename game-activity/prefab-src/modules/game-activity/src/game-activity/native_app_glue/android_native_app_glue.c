@@ -155,6 +155,11 @@ struct android_app_impl {
      * key buffer overflow or growth failure. Protected by app.mutex. */
     bool motionOverflowWarned;
     bool keyOverflowWarned;
+
+    /* Whether queuing motion events posts APP_CMD_TOUCH_EVENT to msgwrite.
+     * Default true; writes hold app.mutex with a release-atomic store, while
+     * android_app_is_touch_wakeup_enabled reads acquire-atomically without locking. */
+    bool touchWakeupEnabled;
 };
 
 #if defined(__cplusplus)
@@ -181,6 +186,10 @@ static bool g_android_main_running = false;
 
 static inline struct android_app_impl* to_impl(struct android_app* app) {
     return (struct android_app_impl*)app;
+}
+
+static inline const struct android_app_impl* to_impl_const(const struct android_app* app) {
+    return (const struct android_app_impl*)app;
 }
 
 static uint64_t get_clock_now_ns(clockid_t clock_id) {
@@ -754,6 +763,7 @@ static struct android_app* android_app_create(GameActivity* activity, void* save
     android_app->msgread = -1;
     android_app->msgwrite = -1;
     impl->refCount = 2; // 1 for UI thread + 1 for spawned native game thread.
+    __atomic_store_n(&impl->touchWakeupEnabled, true, __ATOMIC_RELAXED);
 
     pthread_mutex_init(&android_app->mutex, NULL);
 
@@ -1099,6 +1109,35 @@ void android_app_set_motion_event_filter(struct android_app* app,
     pthread_mutex_unlock(&app->mutex);
 }
 
+void android_app_set_touch_wakeup_enabled(struct android_app* android_app, bool enabled) {
+    if (android_app == NULL) {
+        return;
+    }
+    struct android_app_impl* impl = to_impl(android_app);
+    pthread_mutex_lock(&android_app->mutex);
+    const bool wasEnabled = __atomic_load_n(&impl->touchWakeupEnabled, __ATOMIC_RELAXED);
+    __atomic_store_n(&impl->touchWakeupEnabled, enabled, __ATOMIC_RELEASE);
+    if (enabled && !wasEnabled &&
+        android_app->inputBuffers[android_app->currentInputBuffer].motionEventsCount > 0) {
+        write_coalesced_cmd_locked(impl, APP_CMD_TOUCH_EVENT);
+    }
+    pthread_mutex_unlock(&android_app->mutex);
+}
+
+bool android_app_is_touch_wakeup_enabled(const struct android_app* android_app) {
+    if (android_app == NULL) {
+        return false;
+    }
+    const struct android_app_impl* impl = to_impl_const(android_app);
+    return __atomic_load_n(&impl->touchWakeupEnabled, __ATOMIC_ACQUIRE);
+}
+
+static inline void maybe_notify_touch_cmd_locked(struct android_app_impl* impl, bool notifyPipe) {
+    if (notifyPipe && __atomic_load_n(&impl->touchWakeupEnabled, __ATOMIC_ACQUIRE)) {
+        write_coalesced_cmd_locked(impl, APP_CMD_TOUCH_EVENT);
+    }
+}
+
 static void destroy_motion_event_elem(void* elem) {
     GameActivityMotionEvent_destroy((GameActivityMotionEvent*)elem);
 }
@@ -1234,7 +1273,7 @@ static bool onTouchEvent(GameActivity* activity, const GameActivityMotionEvent* 
         GameActivityMotionEvent_copy(&inputBuffer->motionEvents[newIdx], event);
     }
 
-    write_coalesced_cmd_locked(impl, APP_CMD_TOUCH_EVENT);
+    maybe_notify_touch_cmd_locked(impl, true);
     pthread_mutex_unlock(&android_app->mutex);
     return true;
 }

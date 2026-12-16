@@ -1579,4 +1579,173 @@ TEST_F(GameActivityCommandPipeHostTest, StalledCommandPipeAndInputBurstConcurren
     EXPECT_EQ(GetLiveLooperCount(), 0);
 }
 
+// (i) APP_CMD_TOUCH_EVENT wakeup opt-out and re-enable signalling.
+
+TEST_F(GameActivityCommandPipeHostTest, TouchWakeupDefaultNullAndConcurrentRead) {
+    EXPECT_EQ(ANDROID_APP_HAS_TOUCH_WAKEUP_CONTROL, 1);
+    EXPECT_FALSE(android_app_is_touch_wakeup_enabled(nullptr));
+    android_app_set_touch_wakeup_enabled(nullptr, false);
+    android_app_set_touch_wakeup_enabled(nullptr, true);
+    EXPECT_FALSE(android_app_is_touch_wakeup_enabled(nullptr));
+
+    HostActivitySession* session = CreateRunningSession();
+    struct android_app* app = session->app();
+    EXPECT_TRUE(android_app_is_touch_wakeup_enabled(app));
+
+    android_app_set_touch_wakeup_enabled(app, false);
+    EXPECT_FALSE(android_app_is_touch_wakeup_enabled(app));
+    android_app_set_touch_wakeup_enabled(app, true);
+    EXPECT_TRUE(android_app_is_touch_wakeup_enabled(app));
+
+    // Exercise lock-free acquire reads concurrently with locked release writes under TSan.
+    auto reader_started = CreateGate(false);
+    std::atomic<bool> done{false};
+    std::thread reader([app, reader_started, &done]() {
+        reader_started->Open();
+        do {
+            (void)android_app_is_touch_wakeup_enabled(app);
+        } while (!done.load(std::memory_order_acquire));
+    });
+    reader_started->Wait();
+    for (int i = 0; i < 64; ++i) {
+        android_app_set_touch_wakeup_enabled(app, (i % 2) == 0);
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+}
+
+TEST_F(GameActivityCommandPipeHostTest, TouchWakeupOptOutSuppressesTouchCmdButKeepsQueueAndKeys) {
+    HostActivitySession* session = CreateRunningSession();
+    struct android_app* app = session->app();
+
+    android_app_set_touch_wakeup_enabled(app, false);
+    ASSERT_FALSE(android_app_is_touch_wakeup_enabled(app));
+
+    ScopedMotionEvent down(AMOTION_EVENT_ACTION_DOWN, 1);
+    ScopedMotionEvent up(AMOTION_EVENT_ACTION_UP, 2);
+    ASSERT_TRUE(session->TouchEvent(down.event()));
+    ASSERT_TRUE(session->TouchEvent(up.event()));
+    ASSERT_TRUE(session->EditorAction(1));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_EDITOR_ACTION, 1));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 0U);
+
+    GameActivityKeyEvent key = MakeKeyEvent(100);
+    ASSERT_TRUE(session->KeyDown(&key));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_KEY_EVENT, 1));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 0U);
+
+    struct android_input_buffer* buf = android_app_swap_input_buffers(app);
+    ASSERT_NE(buf, nullptr);
+    ASSERT_EQ(buf->motionEventsCount, 2U);
+    EXPECT_EQ(buf->motionEvents[0].eventTime, 1);
+    EXPECT_EQ(buf->motionEvents[1].eventTime, 2);
+    ASSERT_EQ(buf->keyEventsCount, 1U);
+    EXPECT_EQ(buf->keyEvents[0].eventTime, 100);
+    android_app_clear_motion_events(buf);
+    android_app_clear_key_events(buf);
+}
+
+TEST_F(GameActivityCommandPipeHostTest, TouchWakeupReenableSignalsQueuedMotionAndCoalesces) {
+    HostActivitySession* session = CreateRunningSession();
+    struct android_app* app = session->app();
+
+    // Queue multiple motion events while disabled, then re-enable with no new touch.
+    android_app_set_touch_wakeup_enabled(app, false);
+    ScopedMotionEvent down(AMOTION_EVENT_ACTION_DOWN, 10);
+    ScopedMotionEvent up(AMOTION_EVENT_ACTION_UP, 11);
+    ASSERT_TRUE(session->TouchEvent(down.event()));
+    ASSERT_TRUE(session->TouchEvent(up.event()));
+    ASSERT_TRUE(session->EditorAction(1));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_EDITOR_ACTION, 1));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 0U);
+
+    android_app_set_touch_wakeup_enabled(app, true);
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_TOUCH_EVENT, 1));
+    ASSERT_TRUE(session->EditorAction(2));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_EDITOR_ACTION, 2));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 1U);
+
+    struct android_input_buffer* buf = android_app_swap_input_buffers(app);
+    ASSERT_NE(buf, nullptr);
+    ASSERT_EQ(buf->motionEventsCount, 2U);
+    EXPECT_EQ(buf->motionEvents[0].eventTime, 10);
+    EXPECT_EQ(buf->motionEvents[1].eventTime, 11);
+    android_app_clear_motion_events(buf);
+
+    // Re-enabling while APP_CMD_TOUCH_EVENT is already pending must stay coalesced.
+    ASSERT_TRUE(session->StallNative());
+    ScopedMotionEvent pending_down(AMOTION_EVENT_ACTION_DOWN, 20);
+    ASSERT_TRUE(session->TouchEvent(pending_down.event()));
+    android_app_set_touch_wakeup_enabled(app, false);
+    ScopedMotionEvent suppressed_up(AMOTION_EVENT_ACTION_UP, 21);
+    ASSERT_TRUE(session->TouchEvent(suppressed_up.event()));
+    android_app_set_touch_wakeup_enabled(app, true);
+    ASSERT_TRUE(session->EditorAction(3));
+    session->ResumeNative();
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_EDITOR_ACTION, 3));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 2U);
+
+    buf = android_app_swap_input_buffers(app);
+    ASSERT_NE(buf, nullptr);
+    ASSERT_EQ(buf->motionEventsCount, 2U);
+    EXPECT_EQ(buf->motionEvents[0].eventTime, 20);
+    EXPECT_EQ(buf->motionEvents[1].eventTime, 21);
+    android_app_clear_motion_events(buf);
+}
+
+TEST_F(GameActivityCommandPipeHostTest, TouchWakeupNoSpuriousCmdWhenEmptyOrAlreadyEnabled) {
+    HostActivitySession* session = CreateRunningSession();
+    struct android_app* app = session->app();
+
+    // Re-enable with no queued events.
+    android_app_set_touch_wakeup_enabled(app, false);
+    android_app_set_touch_wakeup_enabled(app, true);
+    ASSERT_TRUE(session->EditorAction(1));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_EDITOR_ACTION, 1));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 0U);
+
+    // Re-enable with only a queued key event and no motion events.
+    android_app_set_touch_wakeup_enabled(app, false);
+    GameActivityKeyEvent key = MakeKeyEvent(1);
+    ASSERT_TRUE(session->KeyDown(&key));
+    android_app_set_touch_wakeup_enabled(app, true);
+    ASSERT_TRUE(session->EditorAction(2));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_EDITOR_ACTION, 2));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_KEY_EVENT), 1U);
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 0U);
+    struct android_input_buffer* buf = android_app_swap_input_buffers(app);
+    ASSERT_NE(buf, nullptr);
+    EXPECT_EQ(buf->motionEventsCount, 0U);
+    ASSERT_EQ(buf->keyEventsCount, 1U);
+    android_app_clear_key_events(buf);
+
+    // Re-enable after swapping queued motion into the consumer slot (current slot is empty).
+    android_app_set_touch_wakeup_enabled(app, false);
+    ScopedMotionEvent swapped_motion(AMOTION_EVENT_ACTION_DOWN, 1);
+    ASSERT_TRUE(session->TouchEvent(swapped_motion.event()));
+    struct android_input_buffer* consumer_buf = android_app_swap_input_buffers(app);
+    ASSERT_NE(consumer_buf, nullptr);
+    ASSERT_EQ(consumer_buf->motionEventsCount, 1U);
+    android_app_set_touch_wakeup_enabled(app, true);
+    ASSERT_TRUE(session->EditorAction(3));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_EDITOR_ACTION, 3));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 0U);
+    android_app_clear_motion_events(consumer_buf);
+
+    // Calling set(true) while already enabled after APP_CMD_TOUCH_EVENT was read does not re-emit.
+    ScopedMotionEvent unread_motion(AMOTION_EVENT_ACTION_DOWN, 2);
+    ASSERT_TRUE(session->TouchEvent(unread_motion.event()));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_TOUCH_EVENT, 1));
+    android_app_set_touch_wakeup_enabled(app, true);
+    ASSERT_TRUE(session->EditorAction(4));
+    ASSERT_TRUE(session->controller()->WaitForCmdCount(APP_CMD_EDITOR_ACTION, 4));
+    EXPECT_EQ(session->controller()->CountCmd(APP_CMD_TOUCH_EVENT), 1U);
+
+    buf = android_app_swap_input_buffers(app);
+    ASSERT_NE(buf, nullptr);
+    ASSERT_EQ(buf->motionEventsCount, 1U);
+    EXPECT_EQ(buf->motionEvents[0].eventTime, 2);
+    android_app_clear_motion_events(buf);
+}
+
 } // namespace

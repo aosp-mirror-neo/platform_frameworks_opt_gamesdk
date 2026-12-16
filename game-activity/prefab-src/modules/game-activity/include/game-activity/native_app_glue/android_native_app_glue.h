@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "game-activity/GameActivity.h"
@@ -525,6 +526,42 @@ void android_app_set_key_event_filter(struct android_app* app, android_key_event
  */
 void android_app_set_motion_event_filter(struct android_app* app,
                                          android_motion_event_filter filter);
+
+/**
+ * Compile-time feature detection macro indicating that
+ * android_app_set_touch_wakeup_enabled() and
+ * android_app_is_touch_wakeup_enabled() are declared by this header.
+ */
+#define ANDROID_APP_HAS_TOUCH_WAKEUP_CONTROL 1
+
+/**
+ * Enable or disable posting APP_CMD_TOUCH_EVENT to the command pipe when
+ * motion events are queued.
+ *
+ * Enabled by default (true) so event-driven apps blocking in
+ * ALooper_pollOnce(-1) wake up when touch input arrives. Frame-paced game
+ * loops that poll android_app_swap_input_buffers() every frame can set this
+ * to false to avoid a per-touch pipe write() syscall on the input thread.
+ * Key events (APP_CMD_KEY_EVENT) and all lifecycle commands are unaffected.
+ *
+ * Switching from false to true posts a coalesced APP_CMD_TOUCH_EVENT if motion
+ * events are already queued in the current input buffer, so callers do not
+ * need to call android_app_swap_input_buffers() before blocking in
+ * ALooper_pollOnce(-1). Ignored if android_app is NULL.
+ *
+ * Thread-safe; may be called from any thread (for example android_main). Must
+ * not be called from inside motionEventFilter or keyEventFilter because it
+ * acquires android_app->mutex.
+ */
+void android_app_set_touch_wakeup_enabled(struct android_app* android_app, bool enabled);
+
+/**
+ * Returns whether APP_CMD_TOUCH_EVENT command-pipe wakeups are enabled for
+ * android_app (default: true; returns false if android_app is NULL).
+ *
+ * Thread-safe; may be called from any thread.
+ */
+bool android_app_is_touch_wakeup_enabled(const struct android_app* android_app);
 
 /**
  * You can send your custom events using the function below.
