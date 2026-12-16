@@ -443,6 +443,7 @@ struct NativeCode : public GameActivity {
 
     std::atomic<int> refCount{1};
     std::atomic<bool> destroyed{false};
+    bool (*glueOnTouchEvent)(GameActivity*, const GameActivityMotionEvent*) = nullptr;
 };
 
 static void readConfigurationValues(NativeCode* code, jobject javaConfig);
@@ -455,6 +456,13 @@ extern "C" void GameActivity_retainInternal(GameActivity* activity) {
 extern "C" void GameActivity_releaseInternal(GameActivity* activity) {
     if (activity == nullptr) return;
     static_cast<NativeCode*>(activity)->releaseReference(nullptr);
+}
+
+extern "C" void GameActivity_registerGlueTouchCallbackInternal(
+        GameActivity* activity,
+        bool (*glueOnTouchEvent)(GameActivity*, const GameActivityMotionEvent*)) {
+    if (activity == nullptr) return;
+    static_cast<NativeCode*>(activity)->glueOnTouchEvent = glueOnTouchEvent;
 }
 
 extern "C" void GameActivity_finish(GameActivity* activity) {
@@ -1202,6 +1210,18 @@ static bool onBatchedTouchEvent_native(JNIEnv* env, jobject javaGameActivity, jl
 
     c_event.precisionX = precisionX;
     c_event.precisionY = precisionY;
+
+    if (code->glueOnTouchEvent != nullptr &&
+        code->callbacks.onTouchEvent == code->glueOnTouchEvent) {
+        if (!GameActivityMotionEvent_fromPackedJavaScratch(env, &c_event, packedPointerCount,
+                                                           historySize,
+                                                           static_cast<uint64_t>(activeAxesMask),
+                                                           packedInts, packedFloats,
+                                                           packedHistTimes)) {
+            return false;
+        }
+        return code->callbacks.onTouchEvent(code, &c_event);
+    }
 
     if (!GameActivityMotionEvent_fromPackedJava(env, &c_event, packedPointerCount, historySize,
                                                 static_cast<uint64_t>(activeAxesMask), packedInts,

@@ -342,6 +342,13 @@ void GameActivity_releaseInternal(GameActivity* activity) {
     registry.cv.notify_all();
 }
 
+void GameActivity_registerGlueTouchCallbackInternal(
+        GameActivity* activity,
+        bool (*glueOnTouchEvent)(GameActivity*, const GameActivityMotionEvent*)) {
+    (void)activity;
+    (void)glueOnTouchEvent;
+}
+
 void android_main(struct android_app* app) {
     auto& state = GetMainDispatchState();
     game_activity_host::AndroidMainHandler handler;

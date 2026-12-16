@@ -38,6 +38,16 @@ void GameActivity_retainInternal(GameActivity* activity);
  */
 void GameActivity_releaseInternal(GameActivity* activity);
 
+/**
+ * Registers the android_native_app_glue `onTouchEvent` callback pointer on
+ * `activity` so `GameActivity` can marshal historical motion samples through
+ * reusable UI-thread scratch storage directly into the glue's per-buffer arena
+ * without per-event heap allocations.
+ */
+void GameActivity_registerGlueTouchCallbackInternal(
+        GameActivity* activity,
+        bool (*glueOnTouchEvent)(GameActivity*, const GameActivityMotionEvent*));
+
 #ifdef __cplusplus
 }
 #endif

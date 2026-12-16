@@ -30,15 +30,17 @@
 #include <ios>
 #include <limits>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "../../game-activity/prefab-src/modules/game-activity/src/game-activity/GameActivityEvents_internal.h"
 #include "game_activity_host_hooks.h"
 
-extern "C" bool game_activity_events_host_alloc_historical_buffers(GameActivityMotionEvent* event,
-                                                                   size_t pointer_count,
-                                                                   int history_size);
+extern "C" {
+bool game_activity_events_host_alloc_historical_buffers(GameActivityMotionEvent* event,
+                                                        size_t pointer_count, int history_size);
+}
 
 namespace {
 
@@ -49,6 +51,7 @@ using game_activity_host::GetMallocFaultTriggers;
 using game_activity_host::InjectMallocFault;
 using game_activity_host::ResetAllFaults;
 using game_activity_host::ResetHostEnvironment;
+using game_activity_host::ScopedTestArena;
 
 class ScopedMotionEventDestroy {
 public:
@@ -108,7 +111,7 @@ TEST_F(GameActivityEventsHostTest, MotionEventDestroyHandlesNullAndIsIdempotent)
     EXPECT_EQ(event.historySize, 0);
 }
 
-TEST_F(GameActivityEventsHostTest, MotionEventCopyDeepCopiesHistoryAndAxisIndexingMatches) {
+TEST_F(GameActivityEventsHostTest, CopyMotionEventToArenaDeepCopiesHistoryAndAxisIndexingMatches) {
     GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_PRESSURE);
 
     constexpr uint32_t kPointers = 3;
@@ -138,9 +141,11 @@ TEST_F(GameActivityEventsHostTest, MotionEventCopyDeepCopiesHistoryAndAxisIndexi
         }
     }
 
+    ScopedTestArena arena;
+    ASSERT_NE(arena.get(), nullptr);
     GameActivityMotionEvent dst{};
     ScopedMotionEventDestroy dst_cleanup(&dst);
-    GameActivityMotionEvent_copy(&dst, &src);
+    game_activity_host_arena_copy_motion_event(&dst, &src, arena.get());
 
     EXPECT_EQ(dst.deviceId, src.deviceId);
     EXPECT_EQ(dst.source, src.source);
@@ -154,6 +159,9 @@ TEST_F(GameActivityEventsHostTest, MotionEventCopyDeepCopiesHistoryAndAxisIndexi
     EXPECT_NE(dst.historicalAxisValues, src.historicalAxisValues);
     EXPECT_NE(dst.historicalEventTimesMillis, src.historicalEventTimesMillis);
     EXPECT_NE(dst.historicalEventTimesNanos, src.historicalEventTimesNanos);
+    EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(dst.historicalAxisValues));
+    EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(dst.historicalEventTimesMillis));
+    EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(dst.historicalEventTimesNanos));
 
     // Mutate source after copy to prove deep ownership.
     src.historicalAxisValues[0] = -999.0f;
@@ -206,13 +214,17 @@ TEST_F(GameActivityEventsHostTest, MotionEventCopyDeepCopiesHistoryAndAxisIndexi
                     0.0f);
     EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_WARN, "must be enabled"), 1U);
 
+    // Destroy on an arena-backed event must skip free() without crashing; arena owns the slabs.
     GameActivityMotionEvent_destroy(&dst);
+    EXPECT_EQ(dst.historySize, 0);
 }
 
-TEST_F(GameActivityEventsHostTest, CopyHandlesNullPointersAndNonPositiveCounts) {
+TEST_F(GameActivityEventsHostTest, CopyToArenaAndAllocHandleNullPointersAndNonPositiveCounts) {
     float dummy_axis[GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT]{};
     int64_t dummy_millis[1]{10};
     int64_t dummy_nanos[1]{10000000};
+    ScopedTestArena arena;
+    ASSERT_NE(arena.get(), nullptr);
 
     // Case 1..3: Any of the three historical source pointers is NULL.
     for (int null_which = 0; null_which < 3; ++null_which) {
@@ -225,7 +237,11 @@ TEST_F(GameActivityEventsHostTest, CopyHandlesNullPointersAndNonPositiveCounts) 
         src.historicalEventTimesNanos = (null_which == 2) ? nullptr : dummy_nanos;
 
         GameActivityMotionEvent dst{};
-        GameActivityMotionEvent_copy(&dst, &src);
+        dst.historySize = 9;
+        dst.historicalAxisValues = dummy_axis;
+        dst.historicalEventTimesMillis = dummy_millis;
+        dst.historicalEventTimesNanos = dummy_nanos;
+        game_activity_host_arena_copy_motion_event(&dst, &src, arena.get());
         EXPECT_EQ(dst.deviceId, 10 + null_which);
         EXPECT_EQ(dst.historySize, 0);
         EXPECT_EQ(dst.historicalAxisValues, nullptr);
@@ -233,18 +249,23 @@ TEST_F(GameActivityEventsHostTest, CopyHandlesNullPointersAndNonPositiveCounts) 
         EXPECT_EQ(dst.historicalEventTimesNanos, nullptr);
     }
 
-    // Case 4: Negative historySize.
-    {
+    // Case 4: Non-positive historySize or zero pointerCount on copy_motion_event_to_arena.
+    constexpr std::array<std::pair<uint32_t, int>, 3> kInvalidCounts = {{
+            {1U, -5},
+            {1U, 0},
+            {0U, 2},
+    }};
+    for (const auto& [pointers, history] : kInvalidCounts) {
         GameActivityMotionEvent src{};
         src.deviceId = 42;
-        src.pointerCount = 1;
-        src.historySize = -5;
+        src.pointerCount = pointers;
+        src.historySize = history;
         src.historicalAxisValues = dummy_axis;
         src.historicalEventTimesMillis = dummy_millis;
         src.historicalEventTimesNanos = dummy_nanos;
 
         GameActivityMotionEvent dst{};
-        GameActivityMotionEvent_copy(&dst, &src);
+        game_activity_host_arena_copy_motion_event(&dst, &src, arena.get());
         EXPECT_EQ(dst.deviceId, 42);
         EXPECT_EQ(dst.historySize, 0);
         EXPECT_EQ(dst.historicalAxisValues, nullptr);
@@ -252,7 +273,8 @@ TEST_F(GameActivityEventsHostTest, CopyHandlesNullPointersAndNonPositiveCounts) 
         EXPECT_EQ(dst.historicalEventTimesNanos, nullptr);
     }
 
-    // Case 5: Zero historySize and zero pointerCount.
+    // Case 5: Zero historySize, zero pointerCount, and negative historySize on
+    // allocHistoricalBuffers.
     {
         GameActivityMotionEvent event{};
         EXPECT_FALSE(game_activity_events_host_alloc_historical_buffers(&event, 1, 0));
@@ -266,30 +288,20 @@ TEST_F(GameActivityEventsHostTest, CopyHandlesNullPointersAndNonPositiveCounts) 
 }
 
 TEST_F(GameActivityEventsHostTest, OverflowChecksDropHistoryWithoutAllocation) {
-    float dummy_axis[1]{};
-    int64_t dummy_millis[1]{};
-    int64_t dummy_nanos[1]{};
-
-    // 1. Copy path overflow: historyCount > SIZE_MAX / (pointerCount * AXIS_COUNT).
+    // 1. Direct allocHistoricalBuffers check for historyCount > SIZE_MAX / (pointerCount * AXIS).
     ClearCapturedLogs();
     ResetAllFaults();
     InjectMallocFault(FaultMode::kSticky);
     {
-        GameActivityMotionEvent src{};
-        src.deviceId = 77;
-        src.pointerCount = std::numeric_limits<uint32_t>::max();
-        src.historySize = INT_MAX;
-        src.historicalAxisValues = dummy_axis;
-        src.historicalEventTimesMillis = dummy_millis;
-        src.historicalEventTimesNanos = dummy_nanos;
-
-        GameActivityMotionEvent dst{};
-        GameActivityMotionEvent_copy(&dst, &src);
-        EXPECT_EQ(dst.deviceId, 77);
-        EXPECT_EQ(dst.historySize, 0);
-        EXPECT_EQ(dst.historicalAxisValues, nullptr);
-        EXPECT_EQ(dst.historicalEventTimesMillis, nullptr);
-        EXPECT_EQ(dst.historicalEventTimesNanos, nullptr);
+        GameActivityMotionEvent event{};
+        EXPECT_FALSE(game_activity_events_host_alloc_historical_buffers(&event,
+                                                                        std::numeric_limits<
+                                                                                uint32_t>::max(),
+                                                                        INT_MAX));
+        EXPECT_EQ(event.historySize, 0);
+        EXPECT_EQ(event.historicalAxisValues, nullptr);
+        EXPECT_EQ(event.historicalEventTimesMillis, nullptr);
+        EXPECT_EQ(event.historicalEventTimesNanos, nullptr);
     }
     EXPECT_EQ(GetMallocFaultTriggers(), 0);
     EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_WARN,
@@ -330,25 +342,81 @@ TEST_F(GameActivityEventsHostTest, OverflowChecksDropHistoryWithoutAllocation) {
     EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_WARN,
                                 "Overflow computing historical motion buffer size"),
               1U);
+
+    // 4. Arena copy path overflow via shared GameActivityMotionEvent_computeHistoricalAxisCount.
+    float dummy_axis[1]{};
+    int64_t dummy_millis[1]{};
+    int64_t dummy_nanos[1]{};
+    ScopedTestArena arena;
+    ASSERT_NE(arena.get(), nullptr);
+    ClearCapturedLogs();
+    ResetAllFaults();
+    InjectMallocFault(FaultMode::kSticky);
+    {
+        GameActivityMotionEvent src{};
+        src.deviceId = 77;
+        src.pointerCount = std::numeric_limits<uint32_t>::max();
+        src.historySize = INT_MAX;
+        src.historicalAxisValues = dummy_axis;
+        src.historicalEventTimesMillis = dummy_millis;
+        src.historicalEventTimesNanos = dummy_nanos;
+
+        GameActivityMotionEvent dst{};
+        game_activity_host_arena_copy_motion_event(&dst, &src, arena.get());
+        EXPECT_EQ(dst.deviceId, 77);
+        EXPECT_EQ(dst.historySize, 0);
+        EXPECT_EQ(dst.historicalAxisValues, nullptr);
+        EXPECT_EQ(dst.historicalEventTimesMillis, nullptr);
+        EXPECT_EQ(dst.historicalEventTimesNanos, nullptr);
+    }
+    EXPECT_EQ(GetMallocFaultTriggers(), 0);
+    EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_WARN,
+                                "Overflow computing historical motion buffer size"),
+              1U);
 }
 
 TEST_F(GameActivityEventsHostTest, MallocFailureOnAnyHistoricalBufferCleansUpWithoutLeaks) {
-    GameActivityMotionEvent src{};
-    ScopedMotionEventDestroy src_cleanup(&src);
-    src.deviceId = 99;
-    src.action = AMOTION_EVENT_ACTION_MOVE;
-    src.pointerCount = 2;
-    ASSERT_TRUE(game_activity_events_host_alloc_historical_buffers(&src, 2, 3));
-
-    // Fail the 1st (axisValues), 2nd (millis), and 3rd (nanos) malloc in turn.
+    // Fail the 1st (axisValues), 2nd (millis), and 3rd (nanos) allocation in turn.
     for (int skip_calls = 0; skip_calls < 3; ++skip_calls) {
         ClearCapturedLogs();
         InjectMallocFault(FaultMode::kOneShot, static_cast<uint32_t>(skip_calls));
 
-        GameActivityMotionEvent dst{};
-        GameActivityMotionEvent_copy(&dst, &src);
+        GameActivityMotionEvent event{};
+        EXPECT_FALSE(game_activity_events_host_alloc_historical_buffers(&event, 2, 3));
 
         EXPECT_EQ(GetMallocFaultTriggers(), skip_calls + 1);
+        EXPECT_EQ(event.historySize, 0);
+        EXPECT_EQ(event.historicalAxisValues, nullptr);
+        EXPECT_EQ(event.historicalEventTimesMillis, nullptr);
+        EXPECT_EQ(event.historicalEventTimesNanos, nullptr);
+        EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_WARN,
+                                    "Failed to allocate historical motion buffers"),
+                  1U);
+    }
+}
+
+TEST_F(GameActivityEventsHostTest, CopyMotionEventToArenaMallocFailureDropsHistoryWithoutLeaks) {
+    // historySize=4096 makes timesBytes (32 KB) and axisBytes (864 KB) exceed the 16 KB default
+    // chunk so millis, nanos, and axisValues each trigger their own chunk malloc.
+    constexpr int kLargeHistory = 4096;
+    GameActivityMotionEvent src{};
+    ScopedMotionEventDestroy src_cleanup(&src);
+    src.deviceId = 99;
+    src.action = AMOTION_EVENT_ACTION_MOVE;
+    src.pointerCount = 1;
+    ASSERT_TRUE(game_activity_events_host_alloc_historical_buffers(&src, 1, kLargeHistory));
+
+    for (int skip_calls = 0; skip_calls < 3; ++skip_calls) {
+        ScopedTestArena arena;
+        ASSERT_NE(arena.get(), nullptr);
+        ClearCapturedLogs();
+        ResetAllFaults();
+        InjectMallocFault(FaultMode::kOneShot, static_cast<uint32_t>(skip_calls));
+
+        GameActivityMotionEvent dst{};
+        game_activity_host_arena_copy_motion_event(&dst, &src, arena.get());
+
+        EXPECT_EQ(GetMallocFaultTriggers(), 1);
         EXPECT_EQ(dst.deviceId, 99);
         EXPECT_EQ(dst.action, AMOTION_EVENT_ACTION_MOVE);
         EXPECT_EQ(dst.historySize, 0);
@@ -356,11 +424,9 @@ TEST_F(GameActivityEventsHostTest, MallocFailureOnAnyHistoricalBufferCleansUpWit
         EXPECT_EQ(dst.historicalEventTimesMillis, nullptr);
         EXPECT_EQ(dst.historicalEventTimesNanos, nullptr);
         EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_WARN,
-                                    "Failed to allocate historical motion buffers"),
+                                    "Failed to allocate historical motion arena buffers"),
                   1U);
     }
-
-    GameActivityMotionEvent_destroy(&src);
 }
 
 enum class JniFailOp {
@@ -874,6 +940,186 @@ TEST_F(GameActivityEventsHostTest, FromPackedJavaDestroysHistoryAndPreservesPend
         EXPECT_EQ(jni.env()->ExceptionCheck(), JNI_TRUE);
         EXPECT_EQ(jni.exception_clear_count(), 0);
     }
+}
+
+TEST_F(GameActivityEventsHostTest, FromPackedJavaScratchHistoryOomDropsHistoryAndPreservesBuffer) {
+    constexpr uint64_t kMask =
+            (uint64_t{1} << AMOTION_EVENT_AXIS_X) | (uint64_t{1} << AMOTION_EVENT_AXIS_Y);
+    // 1 pointer, 2 axes, 3 history samples: 2 ints, 4 + 6 = 10 floats (fits in stack buffer).
+    FakePackedJniEnv jni;
+    jintArray ints = jni.MakeIntArray({11, 2});
+    jfloatArray floats =
+            jni.MakeFloatArray({10.0f, 20.0f, 1.5f, 2.5f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f});
+    jlongArray hist_times = jni.MakeLongArray({100, 200, 300});
+
+    // Fail millis (0), nanos (1), and axisValues (2) growth on fresh threads.
+    for (uint32_t skip_calls = 0; skip_calls < 3; ++skip_calls) {
+        SCOPED_TRACE(::testing::Message() << "skip_calls=" << skip_calls);
+        ClearCapturedLogs();
+        ResetAllFaults();
+        InjectMallocFault(FaultMode::kOneShot, skip_calls);
+
+        bool ok = false;
+        GameActivityMotionEvent event{};
+        std::thread worker([&]() {
+            ok = GameActivityMotionEvent_fromPackedJavaScratch(jni.env(), &event, 1, 3, kMask, ints,
+                                                               floats, hist_times);
+        });
+        worker.join();
+
+        EXPECT_TRUE(ok);
+        EXPECT_EQ(GetMallocFaultTriggers(), 1);
+        EXPECT_EQ(event.pointerCount, 1U);
+        EXPECT_EQ(event.pointers[0].id, 11);
+        EXPECT_EQ(event.pointers[0].toolType, 2);
+        EXPECT_FLOAT_EQ(event.pointers[0].rawX, 10.0f);
+        EXPECT_FLOAT_EQ(event.pointers[0].rawY, 20.0f);
+        EXPECT_FLOAT_EQ(event.pointers[0].axisValues[AMOTION_EVENT_AXIS_X], 1.5f);
+        EXPECT_FLOAT_EQ(event.pointers[0].axisValues[AMOTION_EVENT_AXIS_Y], 2.5f);
+        EXPECT_EQ(event.historySize, 0);
+        EXPECT_EQ(event.historicalAxisValues, nullptr);
+        EXPECT_EQ(event.historicalEventTimesMillis, nullptr);
+        EXPECT_EQ(event.historicalEventTimesNanos, nullptr);
+        EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_WARN,
+                                    "Failed to allocate scratch historical motion buffers"),
+                  1U);
+    }
+
+    // Failed growth must preserve the previously allocated scratch buffer and capacity.
+    std::thread reuse_worker([&]() {
+        jfloatArray large_floats = jni.MakeFloatArray(std::vector<jfloat>(4 + 8 * 2, 0.0f));
+        jlongArray large_times = jni.MakeLongArray(std::vector<jlong>(8, 500));
+
+        ResetAllFaults();
+        GameActivityMotionEvent warm{};
+        ASSERT_TRUE(GameActivityMotionEvent_fromPackedJavaScratch(jni.env(), &warm, 1, 2, kMask,
+                                                                  ints, floats, hist_times));
+        ASSERT_EQ(warm.historySize, 2);
+        const int64_t* warm_millis = warm.historicalEventTimesMillis;
+        const int64_t* warm_nanos = warm.historicalEventTimesNanos;
+        const float* warm_axes = warm.historicalAxisValues;
+
+        InjectMallocFault(FaultMode::kOneShot, 0);
+        GameActivityMotionEvent failed_grow{};
+        ASSERT_TRUE(GameActivityMotionEvent_fromPackedJavaScratch(jni.env(), &failed_grow, 1, 8,
+                                                                  kMask, ints, large_floats,
+                                                                  large_times));
+        EXPECT_EQ(failed_grow.historySize, 0);
+        EXPECT_EQ(failed_grow.historicalAxisValues, nullptr);
+        EXPECT_EQ(failed_grow.historicalEventTimesMillis, nullptr);
+        EXPECT_EQ(failed_grow.historicalEventTimesNanos, nullptr);
+        EXPECT_EQ(GetMallocFaultTriggers(), 1);
+
+        ResetAllFaults();
+        InjectMallocFault(FaultMode::kSticky);
+        GameActivityMotionEvent after{};
+        ASSERT_TRUE(GameActivityMotionEvent_fromPackedJavaScratch(jni.env(), &after, 1, 2, kMask,
+                                                                  ints, floats, hist_times));
+        EXPECT_EQ(GetMallocFaultTriggers(), 0);
+        EXPECT_EQ(after.historySize, 2);
+        EXPECT_EQ(after.historicalEventTimesMillis, warm_millis);
+        EXPECT_EQ(after.historicalEventTimesNanos, warm_nanos);
+        EXPECT_EQ(after.historicalAxisValues, warm_axes);
+    });
+    reuse_worker.join();
+}
+
+TEST_F(GameActivityEventsHostTest, FromPackedJavaScratchPackedFloatsOomReturnsFalseAndResets) {
+    constexpr uint64_t kMask =
+            (uint64_t{1} << AMOTION_EVENT_AXIS_X) | (uint64_t{1} << AMOTION_EVENT_AXIS_Y);
+    // 8 pointers, 2 axes, 16 history samples: 8*4 + 16*8*2 = 288 floats (> 256).
+    constexpr int kPointers = 8;
+    constexpr int kHistory = 16;
+    FakePackedJniEnv jni;
+    jintArray ints = jni.MakeIntArray(std::vector<jint>(kPointers * 2, 1));
+    jfloatArray floats = jni.MakeFloatArray(std::vector<jfloat>(288, 3.0f));
+    jlongArray hist_times = jni.MakeLongArray(std::vector<jlong>(kHistory, 42));
+
+    // Scratch path: skip_calls=3 lets millis, nanos, axisValues succeed and fails packedFloats.
+    ClearCapturedLogs();
+    ResetAllFaults();
+    InjectMallocFault(FaultMode::kOneShot, 3);
+    bool ok = true;
+    GameActivityMotionEvent event{};
+    event.pointerCount = 5;
+    std::thread scratch_worker([&]() {
+        ok = GameActivityMotionEvent_fromPackedJavaScratch(jni.env(), &event, kPointers, kHistory,
+                                                           kMask, ints, floats, hist_times);
+    });
+    scratch_worker.join();
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(GetMallocFaultTriggers(), 1);
+    ExpectMotionEventReset(event);
+    EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_ERROR,
+                                "Failed to allocate packed MotionEvent float buffer"),
+              1U);
+
+    // Heap path: skip_calls=3 lets allocHistoricalBuffers succeed and frees it on packedFloats OOM.
+    ClearCapturedLogs();
+    ResetAllFaults();
+    InjectMallocFault(FaultMode::kOneShot, 3);
+    GameActivityMotionEvent heap_event{};
+    ScopedMotionEventDestroy cleanup(&heap_event);
+    std::thread heap_worker([&]() {
+        ok = GameActivityMotionEvent_fromPackedJava(jni.env(), &heap_event, kPointers, kHistory,
+                                                    kMask, ints, floats, hist_times);
+    });
+    heap_worker.join();
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(GetMallocFaultTriggers(), 1);
+    ExpectMotionEventReset(heap_event);
+    EXPECT_EQ(CountCapturedLogs(ANDROID_LOG_ERROR,
+                                "Failed to allocate packed MotionEvent float buffer"),
+              1U);
+}
+
+TEST_F(GameActivityEventsHostTest, FromPackedJavaScratchReusesLargePackedFloatsBuffer) {
+    constexpr uint64_t kMask =
+            (uint64_t{1} << AMOTION_EVENT_AXIS_X) | (uint64_t{1} << AMOTION_EVENT_AXIS_Y);
+    // 8 pointers, 2 axes: history=16 -> 288 floats; history=15 -> 272 floats (both > 256).
+    constexpr int kPointers = 8;
+    std::vector<jfloat> raw_floats(288, 0.0f);
+    for (size_t i = 0; i < raw_floats.size(); ++i) {
+        raw_floats[i] = static_cast<jfloat>(i + 1) * 0.5f;
+    }
+    FakePackedJniEnv jni;
+    jintArray ints = jni.MakeIntArray(std::vector<jint>(kPointers * 2, 7));
+    jfloatArray floats = jni.MakeFloatArray(raw_floats);
+    jlongArray hist_times = jni.MakeLongArray(std::vector<jlong>(16, 999));
+
+    std::thread worker([&]() {
+        ResetAllFaults();
+        GameActivityMotionEvent first{};
+        ASSERT_TRUE(GameActivityMotionEvent_fromPackedJavaScratch(jni.env(), &first, kPointers, 16,
+                                                                  kMask, ints, floats, hist_times));
+        ASSERT_EQ(first.pointerCount, static_cast<uint32_t>(kPointers));
+        ASSERT_EQ(first.historySize, 16);
+
+        // Steady state: same and smaller >256 float counts must perform zero new mallocs.
+        ResetAllFaults();
+        InjectMallocFault(FaultMode::kSticky);
+
+        GameActivityMotionEvent same{};
+        ASSERT_TRUE(GameActivityMotionEvent_fromPackedJavaScratch(jni.env(), &same, kPointers, 16,
+                                                                  kMask, ints, floats, hist_times));
+        EXPECT_EQ(same.historySize, 16);
+        EXPECT_FLOAT_EQ(same.pointers[0].rawX, 0.5f);
+        EXPECT_FLOAT_EQ(GameActivityMotionEvent_getHistoricalAxisValue(&same, AMOTION_EVENT_AXIS_Y,
+                                                                       7, 15),
+                        144.0f);
+
+        GameActivityMotionEvent smaller{};
+        ASSERT_TRUE(GameActivityMotionEvent_fromPackedJavaScratch(jni.env(), &smaller, kPointers,
+                                                                  15, kMask, ints, floats,
+                                                                  hist_times));
+        EXPECT_EQ(smaller.historySize, 15);
+        EXPECT_FLOAT_EQ(smaller.pointers[0].rawY, 1.0f);
+        EXPECT_FLOAT_EQ(GameActivityMotionEvent_getHistoricalAxisValue(&smaller,
+                                                                       AMOTION_EVENT_AXIS_Y, 7, 14),
+                        136.0f);
+        EXPECT_EQ(GetMallocFaultTriggers(), 0);
+    });
+    worker.join();
 }
 
 } // namespace

@@ -37,6 +37,23 @@ int game_activity_host_pthread_cond_timedwait(pthread_cond_t* cond, pthread_mute
                                               const struct timespec* abstime);
 int game_activity_host_pthread_cond_wait(pthread_cond_t* cond, pthread_mutex_t* mutex);
 
+struct GameActivityMotionEvent;
+struct android_app;
+struct game_activity_host_test_arena;
+
+struct game_activity_host_test_arena* game_activity_host_arena_create(void);
+void game_activity_host_arena_destroy(struct game_activity_host_test_arena* handle);
+void game_activity_host_arena_reset(struct game_activity_host_test_arena* handle);
+void* game_activity_host_arena_alloc(struct game_activity_host_test_arena* handle,
+                                     size_t size_bytes);
+void game_activity_host_arena_copy_motion_event(struct GameActivityMotionEvent* dst,
+                                                const struct GameActivityMotionEvent* src,
+                                                struct game_activity_host_test_arena* handle);
+void game_activity_host_arena_get_stats(const struct game_activity_host_test_arena* handle,
+                                        size_t* total_allocated, size_t* compacted_bytes);
+void game_activity_host_app_get_arena_stats(const struct android_app* app, int buf_ix,
+                                            size_t* total_allocated, size_t* compacted_bytes);
+
 #ifdef __cplusplus
 } // extern "C"
 
@@ -130,6 +147,23 @@ bool WaitForActivityAndConfigReleased(GameActivity* activity, AAssetManager* ass
                                       int timeout_real_ms);
 bool WaitForAllNativeThreadsExited(int timeout_real_ms);
 void ResetHostEnvironment();
+
+class ScopedTestArena {
+public:
+    ScopedTestArena() : arena_(game_activity_host_arena_create()) {}
+    ScopedTestArena(const ScopedTestArena&) = delete;
+    ScopedTestArena& operator=(const ScopedTestArena&) = delete;
+    ~ScopedTestArena() {
+        game_activity_host_arena_destroy(arena_);
+    }
+
+    game_activity_host_test_arena* get() const {
+        return arena_;
+    }
+
+private:
+    game_activity_host_test_arena* arena_;
+};
 
 } // namespace game_activity_host
 #endif // __cplusplus

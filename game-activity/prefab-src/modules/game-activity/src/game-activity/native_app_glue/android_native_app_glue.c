@@ -33,6 +33,17 @@
 
 #define NATIVE_APP_GLUE_MOTION_EVENTS_DEFAULT_BUF_SIZE 16
 #define NATIVE_APP_GLUE_KEY_EVENTS_DEFAULT_BUF_SIZE 4
+/*
+ * Per-input-buffer historical MotionEvent arena sizing constants:
+ * - DEFAULT_CHUNK_BYTES: initial and minimum payload size for each chunk.
+ * - MAX_RETAINED_BYTES: cap on chunk bytes kept across android_input_arena_reset;
+ *   arenas above this cap are destroyed on reset so transient spikes do not linger.
+ * - COMPACT_THRESHOLD_BYTES: bytes of arena growth since the last compaction
+ *   before tail coalescing triggers compact_motion_arena to reclaim dead slabs.
+ */
+#define NATIVE_APP_GLUE_ARENA_DEFAULT_CHUNK_BYTES 16384U
+#define NATIVE_APP_GLUE_ARENA_MAX_RETAINED_BYTES (256U * 1024U)
+#define NATIVE_APP_GLUE_ARENA_COMPACT_THRESHOLD_BYTES (4U * 1024U * 1024U)
 
 /*
  * Upper bounds on buffered motion and key events per swap buffer while the
@@ -99,6 +110,21 @@
 #define LOGV(...) ((void)0)
 #endif
 
+typedef struct android_input_arena_chunk {
+    struct android_input_arena_chunk* next;
+    size_t capacityBytes;
+    size_t usedBytes;
+    /* 8-byte aligned payload for int64_t and float historical sample slabs. */
+    uint64_t payload[];
+} android_input_arena_chunk;
+
+typedef struct android_input_arena {
+    android_input_arena_chunk* head;
+    android_input_arena_chunk* current;
+    size_t totalAllocatedBytes;
+    size_t compactedBytes;
+} android_input_arena;
+
 /*
  * Private extension of `struct android_app`. Embedding `struct android_app`
  * as the initial member preserves exact sizeof and field offsets for binary
@@ -113,7 +139,6 @@ struct android_app_impl {
     /* Ownership refcount (protected by app.mutex): 1 for UI thread + 1 for
      * the detached native game thread. */
     int refCount;
-
     /* Cumulative UI-thread blocked duration (in nanoseconds of condClockId)
      * spent across a backgrounding sequence (onPause, onNativeWindowDestroyed,
      * onSaveInstanceState, onStop). Cleared on START, RESUME, and INIT_WINDOW
@@ -160,7 +185,144 @@ struct android_app_impl {
      * Default true; writes hold app.mutex with a release-atomic store, while
      * android_app_is_touch_wakeup_enabled reads acquire-atomically without locking. */
     bool touchWakeupEnabled;
+
+    /* Per-input-buffer arenas for historical MotionEvent arrays.
+     * Ownership follows app.inputBuffers[i] across android_app_swap_input_buffers. */
+    android_input_arena inputArenas[NATIVE_APP_GLUE_MAX_INPUT_BUFFERS];
+
+    /* Intrusive list link for mapping inputBuffers[i] back to inputArenas[i]. */
+    struct android_app_impl* registryNext;
 };
+
+static pthread_mutex_t g_app_registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct android_app_impl* g_app_registry_head = NULL;
+
+static size_t arena_align8(size_t n) {
+    return (n + 7U) & ~(size_t)7U;
+}
+
+static android_input_arena_chunk* android_input_arena_alloc_chunk(size_t cap) {
+    if (cap > SIZE_MAX - sizeof(android_input_arena_chunk)) {
+        return NULL;
+    }
+    android_input_arena_chunk* chunk =
+            (android_input_arena_chunk*)malloc(sizeof(android_input_arena_chunk) + cap);
+    if (chunk == NULL) {
+        return NULL;
+    }
+    chunk->next = NULL;
+    chunk->capacityBytes = cap;
+    chunk->usedBytes = 0;
+    GameActivityMotionEvent_registerArenaChunk(chunk->payload, cap);
+    return chunk;
+}
+
+static void* android_input_arena_alloc(android_input_arena* arena, size_t sizeBytes) {
+    if (sizeBytes == 0 || sizeBytes > SIZE_MAX - 7U) {
+        return NULL;
+    }
+    size_t aligned = arena_align8(sizeBytes);
+    android_input_arena_chunk* chunk = arena->current;
+    while (chunk != NULL) {
+        if (chunk->capacityBytes - chunk->usedBytes >= aligned) {
+            void* ptr = (uint8_t*)chunk->payload + chunk->usedBytes;
+            chunk->usedBytes += aligned;
+            arena->current = chunk;
+            return ptr;
+        }
+        if (chunk->next == NULL) {
+            break;
+        }
+        chunk = chunk->next;
+    }
+
+    size_t newCap = NATIVE_APP_GLUE_ARENA_DEFAULT_CHUNK_BYTES;
+    if (aligned > newCap) {
+        newCap = aligned;
+    }
+    android_input_arena_chunk* newChunk = android_input_arena_alloc_chunk(newCap);
+    if (newChunk == NULL) {
+        return NULL;
+    }
+    newChunk->usedBytes = aligned;
+    arena->totalAllocatedBytes += newCap;
+    if (chunk != NULL) {
+        chunk->next = newChunk;
+    } else {
+        arena->head = newChunk;
+    }
+    arena->current = newChunk;
+    return (void*)newChunk->payload;
+}
+
+static void android_input_arena_destroy(android_input_arena* arena) {
+    android_input_arena_chunk* chunk = arena->head;
+    while (chunk != NULL) {
+        android_input_arena_chunk* next = chunk->next;
+        GameActivityMotionEvent_unregisterArenaChunk(chunk->payload);
+        free(chunk);
+        chunk = next;
+    }
+    arena->head = NULL;
+    arena->current = NULL;
+    arena->totalAllocatedBytes = 0;
+    arena->compactedBytes = 0;
+}
+
+static void android_input_arena_reset(android_input_arena* arena) {
+    if (arena->totalAllocatedBytes > NATIVE_APP_GLUE_ARENA_MAX_RETAINED_BYTES) {
+        android_input_arena_destroy(arena);
+        return;
+    }
+    android_input_arena_chunk* chunk = arena->head;
+    while (chunk != NULL) {
+        chunk->usedBytes = 0;
+        chunk = chunk->next;
+    }
+    arena->current = arena->head;
+    arena->compactedBytes = 0;
+}
+
+static void register_app_impl(struct android_app_impl* impl) {
+    pthread_mutex_lock(&g_app_registry_mutex);
+    impl->registryNext = g_app_registry_head;
+    g_app_registry_head = impl;
+    pthread_mutex_unlock(&g_app_registry_mutex);
+}
+
+static void unregister_app_impl(struct android_app_impl* impl) {
+    pthread_mutex_lock(&g_app_registry_mutex);
+    struct android_app_impl** cur = &g_app_registry_head;
+    while (*cur != NULL) {
+        if (*cur == impl) {
+            *cur = impl->registryNext;
+            impl->registryNext = NULL;
+            break;
+        }
+        cur = &(*cur)->registryNext;
+    }
+    pthread_mutex_unlock(&g_app_registry_mutex);
+}
+
+static android_input_arena* find_input_arena(struct android_input_buffer* inputBuffer) {
+    android_input_arena* found = NULL;
+    pthread_mutex_lock(&g_app_registry_mutex);
+    struct android_app_impl* node = g_app_registry_head;
+    while (node != NULL) {
+        for (int i = 0; i < NATIVE_APP_GLUE_MAX_INPUT_BUFFERS; ++i) {
+            if (&node->app.inputBuffers[i] == inputBuffer) {
+                found = &node->inputArenas[i];
+                break;
+            }
+        }
+        if (found != NULL) {
+            break;
+        }
+        node = node->registryNext;
+    }
+    pthread_mutex_unlock(&g_app_registry_mutex);
+    return found;
+}
 
 #if defined(__cplusplus)
 static_assert(offsetof(struct android_app_impl, app) == 0,
@@ -520,6 +682,8 @@ static void android_app_release_ref(struct android_app_impl* impl) {
         return;
     }
 
+    unregister_app_impl(impl);
+
     if (impl->app.window != NULL) {
         ANativeWindow_release(impl->app.window);
         impl->app.window = NULL;
@@ -532,8 +696,9 @@ static void android_app_release_ref(struct android_app_impl* impl) {
 
     for (int i = 0; i < NATIVE_APP_GLUE_MAX_INPUT_BUFFERS; ++i) {
         struct android_input_buffer* buf = &impl->app.inputBuffers[i];
+        buf->motionEventsCount = 0;
+        android_input_arena_destroy(&impl->inputArenas[i]);
         if (buf->motionEvents != NULL) {
-            android_app_clear_motion_events(buf);
             free(buf->motionEvents);
             buf->motionEvents = NULL;
         }
@@ -821,6 +986,7 @@ static struct android_app* android_app_create(GameActivity* activity, void* save
     android_app->keyEventFilter = default_key_filter;
     android_app->motionEventFilter = default_motion_filter;
 
+    register_app_impl(impl);
     GameActivity_retainInternal(activity);
 
     LOGV("Launching android_app_entry in a thread");
@@ -1138,8 +1304,132 @@ static inline void maybe_notify_touch_cmd_locked(struct android_app_impl* impl, 
     }
 }
 
-static void destroy_motion_event_elem(void* elem) {
-    GameActivityMotionEvent_destroy((GameActivityMotionEvent*)elem);
+static bool compute_motion_history_bytes(const GameActivityMotionEvent* event,
+                                         size_t* outTimesBytes, size_t* outAxisBytes) {
+    if (event->historicalEventTimesMillis == NULL || event->historicalEventTimesNanos == NULL ||
+        event->historicalAxisValues == NULL) {
+        return false;
+    }
+    size_t axisValuesCount = 0;
+    if (!GameActivityMotionEvent_computeHistoricalAxisCount((size_t)event->pointerCount,
+                                                            event->historySize, &axisValuesCount)) {
+        return false;
+    }
+    *outTimesBytes = (size_t)event->historySize * sizeof(int64_t);
+    *outAxisBytes = axisValuesCount * sizeof(float);
+    return true;
+}
+
+static void copy_motion_event_to_arena(GameActivityMotionEvent* dst,
+                                       const GameActivityMotionEvent* src,
+                                       android_input_arena* arena) {
+    memcpy(dst, src, sizeof(GameActivityMotionEvent));
+    dst->historySize = 0;
+    dst->historicalEventTimesMillis = NULL;
+    dst->historicalEventTimesNanos = NULL;
+    dst->historicalAxisValues = NULL;
+
+    size_t timesBytes = 0;
+    size_t axisBytes = 0;
+    if (!compute_motion_history_bytes(src, &timesBytes, &axisBytes)) {
+        return;
+    }
+
+    int64_t* dstMillis = (int64_t*)android_input_arena_alloc(arena, timesBytes);
+    int64_t* dstNanos = (int64_t*)android_input_arena_alloc(arena, timesBytes);
+    float* dstAxes = (float*)android_input_arena_alloc(arena, axisBytes);
+    if (dstMillis == NULL || dstNanos == NULL || dstAxes == NULL) {
+        LOGW("Failed to allocate historical motion arena buffers (historySize=%d, "
+             "pointerCount=%u); dropping history",
+             src->historySize, (unsigned)src->pointerCount);
+        return;
+    }
+    memcpy(dstMillis, src->historicalEventTimesMillis, timesBytes);
+    memcpy(dstNanos, src->historicalEventTimesNanos, timesBytes);
+    memcpy(dstAxes, src->historicalAxisValues, axisBytes);
+    dst->historySize = src->historySize;
+    dst->historicalEventTimesMillis = dstMillis;
+    dst->historicalEventTimesNanos = dstNanos;
+    dst->historicalAxisValues = dstAxes;
+}
+
+/*
+ * Reclaims dead historical slabs left behind by bulk eviction or repeated tail
+ * coalescing while the native thread is stalled. Pre-allocates a single chunk
+ * sized to hold all live events so OOM leaves existing pointers untouched.
+ */
+static void compact_motion_arena(struct android_input_buffer* inputBuffer,
+                                 android_input_arena* arena, uint64_t liveCount) {
+    if (arena->head == NULL) {
+        return;
+    }
+    if (liveCount == 0) {
+        android_input_arena_reset(arena);
+        return;
+    }
+
+    size_t neededBytes = 0;
+    for (uint64_t i = 0; i < liveCount; ++i) {
+        const GameActivityMotionEvent* ev = &inputBuffer->motionEvents[i];
+        size_t timesBytes = 0;
+        size_t axisBytes = 0;
+        if (!compute_motion_history_bytes(ev, &timesBytes, &axisBytes)) {
+            continue;
+        }
+        if (timesBytes > SIZE_MAX - 7U || axisBytes > SIZE_MAX - 7U) {
+            arena->compactedBytes = arena->totalAllocatedBytes;
+            return;
+        }
+        const size_t alignedTimes = arena_align8(timesBytes);
+        const size_t alignedAxes = arena_align8(axisBytes);
+        if (alignedTimes > SIZE_MAX / 2U || alignedTimes * 2U > SIZE_MAX - alignedAxes ||
+            neededBytes > SIZE_MAX - (alignedTimes * 2U + alignedAxes)) {
+            arena->compactedBytes = arena->totalAllocatedBytes;
+            return;
+        }
+        neededBytes += alignedTimes * 2U + alignedAxes;
+    }
+
+    if (neededBytes == 0) {
+        android_input_arena_reset(arena);
+        return;
+    }
+
+    size_t chunkCap = NATIVE_APP_GLUE_ARENA_DEFAULT_CHUNK_BYTES;
+    if (neededBytes > chunkCap) {
+        chunkCap = neededBytes;
+    }
+    android_input_arena_chunk* freshChunk = android_input_arena_alloc_chunk(chunkCap);
+    if (freshChunk == NULL) {
+        arena->compactedBytes = arena->totalAllocatedBytes;
+        return;
+    }
+
+    android_input_arena fresh = {freshChunk, freshChunk, chunkCap, chunkCap};
+    for (uint64_t i = 0; i < liveCount; ++i) {
+        GameActivityMotionEvent* ev = &inputBuffer->motionEvents[i];
+        size_t timesBytes = 0;
+        size_t axisBytes = 0;
+        if (!compute_motion_history_bytes(ev, &timesBytes, &axisBytes)) {
+            ev->historySize = 0;
+            ev->historicalEventTimesMillis = NULL;
+            ev->historicalEventTimesNanos = NULL;
+            ev->historicalAxisValues = NULL;
+            continue;
+        }
+        int64_t* dstMillis = (int64_t*)android_input_arena_alloc(&fresh, timesBytes);
+        int64_t* dstNanos = (int64_t*)android_input_arena_alloc(&fresh, timesBytes);
+        float* dstAxes = (float*)android_input_arena_alloc(&fresh, axisBytes);
+        memcpy(dstMillis, ev->historicalEventTimesMillis, timesBytes);
+        memcpy(dstNanos, ev->historicalEventTimesNanos, timesBytes);
+        memcpy(dstAxes, ev->historicalAxisValues, axisBytes);
+        ev->historicalEventTimesMillis = dstMillis;
+        ev->historicalEventTimesNanos = dstNanos;
+        ev->historicalAxisValues = dstAxes;
+    }
+
+    android_input_arena_destroy(arena);
+    *arena = fresh;
 }
 
 /*
@@ -1150,8 +1440,7 @@ static void destroy_motion_event_elem(void* elem) {
  * failure from reaching maxSize.
  */
 static uint64_t reserve_input_slot(void** buf, uint64_t* count, uint64_t* capacity, size_t elemSize,
-                                   uint64_t maxSize, void (*destroyElem)(void*), const char* kind,
-                                   bool* overflowWarned) {
+                                   uint64_t maxSize, const char* kind, bool* overflowWarned) {
     bool growFailed = false;
     if (*count >= *capacity && *capacity < maxSize) {
         uint64_t newCap = *capacity * 2;
@@ -1185,11 +1474,6 @@ static uint64_t reserve_input_slot(void** buf, uint64_t* count, uint64_t* capaci
             evictCount = 1;
         }
         char* bytes = (char*)(*buf);
-        if (destroyElem != NULL) {
-            for (uint64_t i = 0; i < evictCount; ++i) {
-                destroyElem(bytes + (size_t)i * elemSize);
-            }
-        }
         uint64_t remaining = *count - evictCount;
         if (remaining > 0) {
             memmove(bytes, bytes + (size_t)evictCount * elemSize, elemSize * (size_t)remaining);
@@ -1239,8 +1523,9 @@ static bool onTouchEvent(GameActivity* activity, const GameActivityMotionEvent* 
         return false;
     }
 
-    struct android_input_buffer* inputBuffer =
-            &android_app->inputBuffers[android_app->currentInputBuffer];
+    int buf_ix = android_app->currentInputBuffer;
+    struct android_input_buffer* inputBuffer = &android_app->inputBuffers[buf_ix];
+    android_input_arena* arena = &impl->inputArenas[buf_ix];
 
     bool coalesced = false;
     if (inputBuffer->motionEventsCount >= inputBuffer->motionEventsBufferSize &&
@@ -1255,22 +1540,47 @@ static bool onTouchEvent(GameActivity* activity, const GameActivityMotionEvent* 
                      "while native game thread is busy",
                      (unsigned long long)inputBuffer->motionEventsBufferSize);
             }
-            GameActivityMotionEvent_destroy(last);
-            GameActivityMotionEvent_copy(last, event);
+            size_t timesBytes = 0;
+            size_t axisBytes = 0;
+            if (compute_motion_history_bytes(event, &timesBytes, &axisBytes) &&
+                last->historicalEventTimesMillis != NULL &&
+                last->historicalEventTimesNanos != NULL && last->historicalAxisValues != NULL &&
+                event->historySize <= last->historySize) {
+                int64_t* reuseMillis = last->historicalEventTimesMillis;
+                int64_t* reuseNanos = last->historicalEventTimesNanos;
+                float* reuseAxes = last->historicalAxisValues;
+                memcpy(last, event, sizeof(GameActivityMotionEvent));
+                memcpy(reuseMillis, event->historicalEventTimesMillis, timesBytes);
+                memcpy(reuseNanos, event->historicalEventTimesNanos, timesBytes);
+                memcpy(reuseAxes, event->historicalAxisValues, axisBytes);
+                last->historicalEventTimesMillis = reuseMillis;
+                last->historicalEventTimesNanos = reuseNanos;
+                last->historicalAxisValues = reuseAxes;
+            } else {
+                copy_motion_event_to_arena(last, event, arena);
+                if (arena->totalAllocatedBytes > arena->compactedBytes &&
+                    arena->totalAllocatedBytes - arena->compactedBytes >
+                            NATIVE_APP_GLUE_ARENA_COMPACT_THRESHOLD_BYTES) {
+                    compact_motion_arena(inputBuffer, arena, inputBuffer->motionEventsCount);
+                }
+            }
             coalesced = true;
         }
     }
 
     if (!coalesced) {
+        const uint64_t prevCount = inputBuffer->motionEventsCount;
         void* rawBuf = inputBuffer->motionEvents;
         uint64_t newIdx = reserve_input_slot(&rawBuf, &inputBuffer->motionEventsCount,
                                              &inputBuffer->motionEventsBufferSize,
                                              sizeof(GameActivityMotionEvent),
-                                             NATIVE_APP_GLUE_MOTION_EVENTS_MAX_BUF_SIZE,
-                                             destroy_motion_event_elem, "Motion",
+                                             NATIVE_APP_GLUE_MOTION_EVENTS_MAX_BUF_SIZE, "Motion",
                                              &impl->motionOverflowWarned);
         inputBuffer->motionEvents = (GameActivityMotionEvent*)rawBuf;
-        GameActivityMotionEvent_copy(&inputBuffer->motionEvents[newIdx], event);
+        if (newIdx < prevCount) {
+            compact_motion_arena(inputBuffer, arena, newIdx);
+        }
+        copy_motion_event_to_arena(&inputBuffer->motionEvents[newIdx], event, arena);
     }
 
     maybe_notify_touch_cmd_locked(impl, true);
@@ -1287,8 +1597,11 @@ struct android_input_buffer* android_app_swap_input_buffers(struct android_app* 
     if (inputBuffer->motionEventsCount == 0 && inputBuffer->keyEventsCount == 0) {
         inputBuffer = NULL;
     } else {
-        android_app->currentInputBuffer =
-                (android_app->currentInputBuffer + 1) % NATIVE_APP_GLUE_MAX_INPUT_BUFFERS;
+        int nextBufIx = (android_app->currentInputBuffer + 1) % NATIVE_APP_GLUE_MAX_INPUT_BUFFERS;
+        if (android_app->inputBuffers[nextBufIx].motionEventsCount == 0) {
+            android_input_arena_reset(&to_impl(android_app)->inputArenas[nextBufIx]);
+        }
+        android_app->currentInputBuffer = nextBufIx;
     }
 
     pthread_mutex_unlock(&android_app->mutex);
@@ -1298,7 +1611,14 @@ struct android_input_buffer* android_app_swap_input_buffers(struct android_app* 
 
 void android_app_clear_motion_events(struct android_input_buffer* inputBuffer) {
     // We do not need to lock here if the inputBuffer has already been swapped
-    // as is handled by the game loop thread
+    // as is handled by the game loop thread.
+    android_input_arena* arena = find_input_arena(inputBuffer);
+    if (arena != NULL) {
+        inputBuffer->motionEventsCount = 0;
+        android_input_arena_reset(arena);
+        return;
+    }
+
     while (inputBuffer->motionEventsCount > 0) {
         GameActivityMotionEvent_destroy(
                 &inputBuffer->motionEvents[inputBuffer->motionEventsCount - 1]);
@@ -1343,7 +1663,7 @@ static bool onKey(GameActivity* activity, const GameActivityKeyEvent* event) {
     uint64_t newIdx =
             reserve_input_slot(&rawBuf, &inputBuffer->keyEventsCount,
                                &inputBuffer->keyEventsBufferSize, sizeof(GameActivityKeyEvent),
-                               NATIVE_APP_GLUE_KEY_EVENTS_MAX_BUF_SIZE, NULL, "Key",
+                               NATIVE_APP_GLUE_KEY_EVENTS_MAX_BUF_SIZE, "Key",
                                &impl->keyOverflowWarned);
     inputBuffer->keyEvents = (GameActivityKeyEvent*)rawBuf;
     memcpy(&inputBuffer->keyEvents[newIdx], event, sizeof(GameActivityKeyEvent));
@@ -1417,6 +1737,7 @@ void GameActivity_onCreate(GameActivity* activity, void* savedState, size_t save
     activity->callbacks->onPause = onPause;
     activity->callbacks->onStop = onStop;
     activity->callbacks->onTouchEvent = onTouchEvent;
+    GameActivity_registerGlueTouchCallbackInternal(activity, onTouchEvent);
     activity->callbacks->onKeyDown = onKey;
     activity->callbacks->onKeyUp = onKey;
     activity->callbacks->onTextInputEvent = onTextInputEvent;

@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -129,8 +131,9 @@ float GameActivityMotionEvent_getHistoricalAxisValue(const GameActivityMotionEve
 
 // Computes historical axis value count for pointerCount * historySize with
 // overflow checks. Returns false on invalid counts or size_t overflow.
-static bool computeHistoricalAxisCount(size_t pointerCount, int historySize,
-                                       size_t* outAxisValuesCount) {
+extern "C" bool GameActivityMotionEvent_computeHistoricalAxisCount(size_t pointerCount,
+                                                                   int historySize,
+                                                                   size_t* outAxisValuesCount) {
     if (historySize <= 0 || pointerCount == 0) {
         return false;
     }
@@ -170,7 +173,8 @@ static bool allocHistoricalBuffers(GameActivityMotionEvent* event, size_t pointe
     event->historicalEventTimesNanos = nullptr;
 
     size_t axisValuesCount = 0;
-    if (!computeHistoricalAxisCount(pointerCount, historySize, &axisValuesCount)) {
+    if (!GameActivityMotionEvent_computeHistoricalAxisCount(pointerCount, historySize,
+                                                            &axisValuesCount)) {
         return false;
     }
     const size_t historyCount = static_cast<size_t>(historySize);
@@ -195,46 +199,145 @@ static bool allocHistoricalBuffers(GameActivityMotionEvent* event, size_t pointe
     return true;
 }
 
+namespace {
+
+template <typename T>
+class ScratchArray {
+public:
+    ScratchArray() = default;
+    ~ScratchArray() {
+        free(data_);
+    }
+
+    ScratchArray(const ScratchArray&) = delete;
+    ScratchArray& operator=(const ScratchArray&) = delete;
+    ScratchArray(ScratchArray&&) = delete;
+    ScratchArray& operator=(ScratchArray&&) = delete;
+
+    bool ensureCapacity(size_t count) {
+        if (count <= capacity_) {
+            return true;
+        }
+        if (count > SIZE_MAX / sizeof(T)) {
+            return false;
+        }
+        T* next = static_cast<T*>(malloc(count * sizeof(T)));
+        if (next == nullptr) {
+            return false;
+        }
+        free(data_);
+        data_ = next;
+        capacity_ = count;
+        return true;
+    }
+
+    T* data() {
+        return data_;
+    }
+
+private:
+    T* data_ = nullptr;
+    size_t capacity_ = 0;
+};
+
+struct MotionEventHistoryScratch {
+    ScratchArray<int64_t> millis;
+    ScratchArray<int64_t> nanos;
+    ScratchArray<float> axisValues;
+    ScratchArray<jfloat> packedFloats;
+};
+
+thread_local MotionEventHistoryScratch gHistoryScratch;
+
+struct ArenaChunkRange {
+    uintptr_t start;
+    uintptr_t end;
+};
+
+struct ArenaChunkRegistry {
+    std::mutex mutex;
+    std::vector<ArenaChunkRange> chunks;
+};
+
+ArenaChunkRegistry& getArenaChunkRegistry() {
+    static ArenaChunkRegistry* const registry = new ArenaChunkRegistry();
+    return *registry;
+}
+
+static std::atomic<size_t> gArenaChunkCount{0};
+
+} // namespace
+
+extern "C" void GameActivityMotionEvent_registerArenaChunk(const void* start, size_t sizeBytes) {
+    if (start == nullptr || sizeBytes == 0) {
+        return;
+    }
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(start);
+    ArenaChunkRegistry& registry = getArenaChunkRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.chunks.push_back({begin, begin + sizeBytes});
+    gArenaChunkCount.store(registry.chunks.size(), std::memory_order_release);
+}
+
+extern "C" void GameActivityMotionEvent_unregisterArenaChunk(const void* start) {
+    if (start == nullptr) {
+        return;
+    }
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(start);
+    ArenaChunkRegistry& registry = getArenaChunkRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    for (size_t i = 0; i < registry.chunks.size(); ++i) {
+        if (registry.chunks[i].start == begin) {
+            registry.chunks[i] = registry.chunks.back();
+            registry.chunks.pop_back();
+            break;
+        }
+    }
+    gArenaChunkCount.store(registry.chunks.size(), std::memory_order_release);
+}
+
+extern "C" bool GameActivityMotionEvent_isArenaPointer(const void* ptr) {
+    if (ptr == nullptr || gArenaChunkCount.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    ArenaChunkRegistry& registry = getArenaChunkRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    for (const ArenaChunkRange& range : registry.chunks) {
+        if (addr >= range.start && addr < range.end) {
+            return true;
+        }
+    }
+    return false;
+}
+
 extern "C" void GameActivityMotionEvent_destroy(GameActivityMotionEvent* c_event) {
     if (c_event == nullptr) {
         return;
     }
-    free(c_event->historicalAxisValues);
+    if (c_event->historicalAxisValues != nullptr &&
+        !GameActivityMotionEvent_isArenaPointer(c_event->historicalAxisValues)) {
+        free(c_event->historicalAxisValues);
+    }
+    if (c_event->historicalEventTimesMillis != nullptr &&
+        !GameActivityMotionEvent_isArenaPointer(c_event->historicalEventTimesMillis)) {
+        free(c_event->historicalEventTimesMillis);
+    }
+    if (c_event->historicalEventTimesNanos != nullptr &&
+        !GameActivityMotionEvent_isArenaPointer(c_event->historicalEventTimesNanos)) {
+        free(c_event->historicalEventTimesNanos);
+    }
     c_event->historicalAxisValues = nullptr;
-    free(c_event->historicalEventTimesMillis);
     c_event->historicalEventTimesMillis = nullptr;
-    free(c_event->historicalEventTimesNanos);
     c_event->historicalEventTimesNanos = nullptr;
     c_event->historySize = 0;
 }
 
-extern "C" void GameActivityMotionEvent_copy(GameActivityMotionEvent* dst,
-                                             const GameActivityMotionEvent* src) {
-    *dst = *src;
-    if (src->historicalAxisValues == nullptr || src->historicalEventTimesMillis == nullptr ||
-        src->historicalEventTimesNanos == nullptr ||
-        !allocHistoricalBuffers(dst, static_cast<size_t>(src->pointerCount), src->historySize)) {
-        dst->historySize = 0;
-        dst->historicalAxisValues = nullptr;
-        dst->historicalEventTimesMillis = nullptr;
-        dst->historicalEventTimesNanos = nullptr;
-        return;
-    }
-
-    const size_t historyCount = static_cast<size_t>(src->historySize);
-    const size_t axisValuesCount = historyCount * static_cast<size_t>(src->pointerCount) *
-            GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
-    memcpy(dst->historicalAxisValues, src->historicalAxisValues, sizeof(float) * axisValuesCount);
-    memcpy(dst->historicalEventTimesMillis, src->historicalEventTimesMillis,
-           sizeof(int64_t) * historyCount);
-    memcpy(dst->historicalEventTimesNanos, src->historicalEventTimesNanos,
-           sizeof(int64_t) * historyCount);
-}
-
-extern "C" bool GameActivityMotionEvent_fromPackedJava(
-        JNIEnv* env, GameActivityMotionEvent* out_event, int packedPointerCount, int historySize,
-        uint64_t activeAxesMask, jintArray packedInts, jfloatArray packedFloats,
-        jlongArray packedHistTimes) {
+static bool populateMotionEventFromPackedJava(JNIEnv* env, GameActivityMotionEvent* out_event,
+                                              int packedPointerCount, int historySize,
+                                              uint64_t activeAxesMask, jintArray packedInts,
+                                              jfloatArray packedFloats, jlongArray packedHistTimes,
+                                              bool useScratchHistory) {
     out_event->pointerCount = 0;
     out_event->historySize = 0;
     out_event->historicalAxisValues = nullptr;
@@ -316,16 +419,51 @@ extern "C" bool GameActivityMotionEvent_fromPackedJava(
     }
 
     int storedHistorySize = historySize;
-    if (storedHistorySize > 0 &&
-        !allocHistoricalBuffers(out_event, storedPtrSz, storedHistorySize)) {
-        storedHistorySize = 0;
+    if (storedHistorySize > 0) {
+        if (useScratchHistory) {
+            size_t totalHistFloats = 0;
+            if (!GameActivityMotionEvent_computeHistoricalAxisCount(storedPtrSz, storedHistorySize,
+                                                                    &totalHistFloats)) {
+                storedHistorySize = 0;
+            } else {
+                const size_t historyCount = static_cast<size_t>(storedHistorySize);
+                if (!gHistoryScratch.millis.ensureCapacity(historyCount) ||
+                    !gHistoryScratch.nanos.ensureCapacity(historyCount) ||
+                    !gHistoryScratch.axisValues.ensureCapacity(totalHistFloats)) {
+                    ALOGW("Failed to allocate scratch historical motion buffers (historySize=%d,"
+                          " pointerCount=%zu); dropping history",
+                          storedHistorySize, storedPtrSz);
+                    storedHistorySize = 0;
+                } else {
+                    out_event->historySize = storedHistorySize;
+                    out_event->historicalEventTimesMillis = gHistoryScratch.millis.data();
+                    out_event->historicalEventTimesNanos = gHistoryScratch.nanos.data();
+                    out_event->historicalAxisValues = gHistoryScratch.axisValues.data();
+                    std::memset(out_event->historicalAxisValues, 0,
+                                totalHistFloats * sizeof(float));
+                }
+            }
+        } else if (!allocHistoricalBuffers(out_event, storedPtrSz, storedHistorySize)) {
+            storedHistorySize = 0;
+        }
     }
+
+    auto resetHistoryOnError = [&]() {
+        if (useScratchHistory) {
+            out_event->historySize = 0;
+            out_event->historicalAxisValues = nullptr;
+            out_event->historicalEventTimesMillis = nullptr;
+            out_event->historicalEventTimesNanos = nullptr;
+        } else {
+            GameActivityMotionEvent_destroy(out_event);
+        }
+    };
 
     jint ints[GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT * 2];
     env->GetIntArrayRegion(packedInts, 0, static_cast<jsize>(storedPtrSz * 2U), ints);
     if (env->ExceptionCheck()) {
         ALOGE("JNI exception reading packed MotionEvent int array");
-        GameActivityMotionEvent_destroy(out_event);
+        resetHistoryOnError();
         return false;
     }
 
@@ -333,16 +471,19 @@ extern "C" bool GameActivityMotionEvent_fromPackedJava(
                                                         : (storedPtrSz * ptrFloatStride);
     constexpr size_t kStackFloatCapacity = 256;
     jfloat stackFloats[kStackFloatCapacity];
-    std::vector<jfloat> heapFloats;
     jfloat* floats = stackFloats;
     if (copyFloatsSz > kStackFloatCapacity) {
-        heapFloats.resize(copyFloatsSz);
-        floats = heapFloats.data();
+        if (!gHistoryScratch.packedFloats.ensureCapacity(copyFloatsSz)) {
+            ALOGE("Failed to allocate packed MotionEvent float buffer (%zu floats)", copyFloatsSz);
+            resetHistoryOnError();
+            return false;
+        }
+        floats = gHistoryScratch.packedFloats.data();
     }
     env->GetFloatArrayRegion(packedFloats, 0, static_cast<jsize>(copyFloatsSz), floats);
     if (env->ExceptionCheck()) {
         ALOGE("JNI exception reading packed MotionEvent float array");
-        GameActivityMotionEvent_destroy(out_event);
+        resetHistoryOnError();
         return false;
     }
 
@@ -353,7 +494,7 @@ extern "C" bool GameActivityMotionEvent_fromPackedJava(
                                 reinterpret_cast<jlong*>(out_event->historicalEventTimesMillis));
         if (env->ExceptionCheck()) {
             ALOGE("JNI exception reading packed MotionEvent historical timestamp array");
-            GameActivityMotionEvent_destroy(out_event);
+            resetHistoryOnError();
             return false;
         }
     }
@@ -393,6 +534,24 @@ extern "C" bool GameActivityMotionEvent_fromPackedJava(
 
     out_event->pointerCount = static_cast<uint32_t>(storedPointerCount);
     return true;
+}
+
+extern "C" bool GameActivityMotionEvent_fromPackedJava(
+        JNIEnv* env, GameActivityMotionEvent* out_event, int packedPointerCount, int historySize,
+        uint64_t activeAxesMask, jintArray packedInts, jfloatArray packedFloats,
+        jlongArray packedHistTimes) {
+    return populateMotionEventFromPackedJava(env, out_event, packedPointerCount, historySize,
+                                             activeAxesMask, packedInts, packedFloats,
+                                             packedHistTimes, /*useScratchHistory=*/false);
+}
+
+extern "C" bool GameActivityMotionEvent_fromPackedJavaScratch(
+        JNIEnv* env, GameActivityMotionEvent* out_event, int packedPointerCount, int historySize,
+        uint64_t activeAxesMask, jintArray packedInts, jfloatArray packedFloats,
+        jlongArray packedHistTimes) {
+    return populateMotionEventFromPackedJava(env, out_event, packedPointerCount, historySize,
+                                             activeAxesMask, packedInts, packedFloats,
+                                             packedHistTimes, /*useScratchHistory=*/true);
 }
 
 static struct {

@@ -35,6 +35,7 @@
 #include <thread>
 #include <vector>
 
+#include "../../game-activity/prefab-src/modules/game-activity/src/game-activity/GameActivityEvents_internal.h"
 #include "game_activity_host_fixture.h"
 #include "game_activity_host_hooks.h"
 
@@ -51,6 +52,7 @@ using game_activity_host::GetFcntlFaultTriggers;
 using game_activity_host::GetLiveConfigurationCount;
 using game_activity_host::GetLiveLooperCount;
 using game_activity_host::GetLiveNativeWindowCount;
+using game_activity_host::GetMallocFaultTriggers;
 using game_activity_host::GetNativeWindowViolationCount;
 using game_activity_host::GetReadFaultTriggers;
 using game_activity_host::GetReallocFaultTriggers;
@@ -58,9 +60,12 @@ using game_activity_host::GetTimedWaitTimeoutCount;
 using game_activity_host::GetTotalActivityInternalRefCount;
 using game_activity_host::GetWriteFaultTriggers;
 using game_activity_host::InjectFcntlFault;
+using game_activity_host::InjectMallocFault;
 using game_activity_host::InjectReadFault;
 using game_activity_host::InjectReallocFault;
 using game_activity_host::InjectWriteFault;
+using game_activity_host::ResetAllFaults;
+using game_activity_host::ScopedTestArena;
 using game_activity_host::SetTimeScale;
 using game_activity_host::WaitForAllNativeThreadsExited;
 
@@ -1746,6 +1751,259 @@ TEST_F(GameActivityCommandPipeHostTest, TouchWakeupNoSpuriousCmdWhenEmptyOrAlrea
     ASSERT_EQ(buf->motionEventsCount, 1U);
     EXPECT_EQ(buf->motionEvents[0].eventTime, 2);
     android_app_clear_motion_events(buf);
+}
+
+TEST_F(GameActivityCommandPipeHostTest,
+       MotionArenaCompactionTracksGrowthAboveThresholdAndAfterOom) {
+    constexpr size_t kCompactThreshold = 4U * 1024U * 1024U;
+    constexpr size_t kBytesPerSample =
+            2U * sizeof(int64_t) + GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT * sizeof(float);
+    constexpr int kLargeHistory = static_cast<int>((kCompactThreshold / kBytesPerSample) + 2048U);
+    constexpr size_t kLargeEventBytes = static_cast<size_t>(kLargeHistory) * kBytesPerSample;
+    static_assert(kLargeEventBytes > kCompactThreshold);
+
+    HostActivitySession* session = CreateRunningSession();
+    ASSERT_TRUE(session->StallNative());
+    struct android_app* app = session->app();
+
+    // Fill the motion buffer to cap: slot 0 holds >4 MB of live history; remaining 1,023 are
+    // zero-history ACTION_MOVE events so totalAllocatedBytes starts above the 4 MB threshold.
+    {
+        ScopedMotionEvent heavy(AMOTION_EVENT_ACTION_MOVE, 0, /*pointer_count=*/1, kLargeHistory);
+        ASSERT_TRUE(session->TouchEvent(heavy.event()));
+    }
+    ScopedMotionEvent empty_move(AMOTION_EVENT_ACTION_MOVE, 1);
+    for (uint64_t i = 1; i < kMaxMotionCap; ++i) {
+        empty_move.mutable_event()->eventTime = static_cast<int64_t>(i);
+        ASSERT_TRUE(session->TouchEvent(empty_move.event()));
+    }
+
+    int buf_ix = 0;
+    const float* initial_slot0_axes = nullptr;
+    size_t total_bytes = 0;
+    size_t compacted_bytes = 0;
+    {
+        ScopedPthreadLock lock(&app->mutex);
+        buf_ix = app->currentInputBuffer;
+        const auto& buf = app->inputBuffers[buf_ix];
+        ASSERT_EQ(buf.motionEventsCount, kMaxMotionCap);
+        initial_slot0_axes = buf.motionEvents[0].historicalAxisValues;
+        ASSERT_NE(initial_slot0_axes, nullptr);
+        game_activity_host_app_get_arena_stats(app, buf_ix, &total_bytes, &compacted_bytes);
+    }
+    EXPECT_EQ(total_bytes, kLargeEventBytes);
+    EXPECT_EQ(compacted_bytes, 0U);
+
+    // 1. Injected OOM during the first compaction leaves pointers intact and sets
+    //    compactedBytes = totalAllocatedBytes so subsequent coalesces do not thrash.
+    ResetAllFaults();
+    InjectMallocFault(FaultMode::kOneShot, 0);
+    empty_move.mutable_event()->eventTime = 2000;
+    ASSERT_TRUE(session->TouchEvent(empty_move.event()));
+    EXPECT_EQ(GetMallocFaultTriggers(), 1);
+    {
+        ScopedPthreadLock lock(&app->mutex);
+        EXPECT_EQ(app->inputBuffers[buf_ix].motionEvents[0].historicalAxisValues,
+                  initial_slot0_axes);
+        game_activity_host_app_get_arena_stats(app, buf_ix, &total_bytes, &compacted_bytes);
+    }
+    EXPECT_EQ(total_bytes, kLargeEventBytes);
+    EXPECT_EQ(compacted_bytes, kLargeEventBytes);
+
+    ResetAllFaults();
+    InjectMallocFault(FaultMode::kSticky);
+    for (int i = 0; i < 5; ++i) {
+        empty_move.mutable_event()->eventTime = 2001 + i;
+        ASSERT_TRUE(session->TouchEvent(empty_move.event()));
+    }
+    EXPECT_EQ(GetMallocFaultTriggers(), 0);
+    ResetAllFaults();
+
+    // 2. Sub-threshold growth during coalescing must not trigger compaction.
+    {
+        ScopedMotionEvent small1(AMOTION_EVENT_ACTION_MOVE, 3000, /*pointer_count=*/1,
+                                 /*history_size=*/200);
+        ASSERT_TRUE(session->TouchEvent(small1.event()));
+        ScopedMotionEvent small2(AMOTION_EVENT_ACTION_MOVE, 3001, /*pointer_count=*/1,
+                                 /*history_size=*/300);
+        ASSERT_TRUE(session->TouchEvent(small2.event()));
+    }
+    {
+        ScopedPthreadLock lock(&app->mutex);
+        EXPECT_EQ(app->inputBuffers[buf_ix].motionEvents[0].historicalAxisValues,
+                  initial_slot0_axes);
+        game_activity_host_app_get_arena_stats(app, buf_ix, &total_bytes, &compacted_bytes);
+    }
+    EXPECT_GT(total_bytes, kLargeEventBytes);
+    EXPECT_LE(total_bytes - compacted_bytes, kCompactThreshold);
+    EXPECT_EQ(compacted_bytes, kLargeEventBytes);
+
+    // 3. Growing past another 4 MB triggers compaction, reclaims dead slabs, and records
+    //    compactedBytes = totalAllocatedBytes so further zero-history coalesces do not recopy.
+    {
+        ScopedMotionEvent heavy_tail(AMOTION_EVENT_ACTION_MOVE, 4000, /*pointer_count=*/1,
+                                     kLargeHistory);
+        ASSERT_TRUE(session->TouchEvent(heavy_tail.event()));
+    }
+    const float* compacted_slot0_axes = nullptr;
+    {
+        ScopedPthreadLock lock(&app->mutex);
+        const auto& buf = app->inputBuffers[buf_ix];
+        compacted_slot0_axes = buf.motionEvents[0].historicalAxisValues;
+        ASSERT_NE(compacted_slot0_axes, nullptr);
+        EXPECT_NE(compacted_slot0_axes, initial_slot0_axes);
+        EXPECT_EQ(buf.motionEvents[0].historySize, kLargeHistory);
+        EXPECT_FLOAT_EQ(buf.motionEvents[0].historicalAxisValues[AMOTION_EVENT_AXIS_X],
+                        ScopedMotionEvent::ExpectedHistoricalX(0, 0, 0));
+        game_activity_host_app_get_arena_stats(app, buf_ix, &total_bytes, &compacted_bytes);
+    }
+    EXPECT_FALSE(GameActivityMotionEvent_isArenaPointer(initial_slot0_axes));
+    EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(compacted_slot0_axes));
+    EXPECT_EQ(total_bytes, 2U * kLargeEventBytes);
+    EXPECT_EQ(compacted_bytes, 2U * kLargeEventBytes);
+
+    ResetAllFaults();
+    InjectMallocFault(FaultMode::kSticky);
+    for (int i = 0; i < 5; ++i) {
+        empty_move.mutable_event()->eventTime = 4001 + i;
+        ASSERT_TRUE(session->TouchEvent(empty_move.event()));
+    }
+    EXPECT_EQ(GetMallocFaultTriggers(), 0);
+    ResetAllFaults();
+    {
+        ScopedPthreadLock lock(&app->mutex);
+        EXPECT_EQ(app->inputBuffers[buf_ix].motionEvents[0].historicalAxisValues,
+                  compacted_slot0_axes);
+    }
+
+    // Swapping and clearing destroys the oversized (>256 KB) arena and unregisters its chunk.
+    struct android_input_buffer* swapped = android_app_swap_input_buffers(app);
+    ASSERT_NE(swapped, nullptr);
+    android_app_clear_motion_events(swapped);
+    game_activity_host_app_get_arena_stats(app, buf_ix, &total_bytes, &compacted_bytes);
+    EXPECT_EQ(total_bytes, 0U);
+    EXPECT_EQ(compacted_bytes, 0U);
+    EXPECT_FALSE(GameActivityMotionEvent_isArenaPointer(compacted_slot0_axes));
+}
+
+TEST_F(GameActivityCommandPipeHostTest, MotionArenaResetRetainsAtOrBelowCapAndDestroysAboveCap) {
+    constexpr size_t kMaxRetainedBytes = 256U * 1024U;
+    constexpr size_t kDefaultChunkBytes = 16384U;
+
+    // 1. Exactly at the 256 KB cap: reset retains the chunk and reuses it without malloc.
+    {
+        ScopedTestArena arena;
+        ASSERT_NE(arena.get(), nullptr);
+        void* first = game_activity_host_arena_alloc(arena.get(), kMaxRetainedBytes);
+        ASSERT_NE(first, nullptr);
+        EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(first));
+
+        game_activity_host_arena_reset(arena.get());
+        size_t total = 0;
+        size_t compacted = 999;
+        game_activity_host_arena_get_stats(arena.get(), &total, &compacted);
+        EXPECT_EQ(total, kMaxRetainedBytes);
+        EXPECT_EQ(compacted, 0U);
+        EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(first));
+
+        ResetAllFaults();
+        InjectMallocFault(FaultMode::kSticky);
+        void* reused = game_activity_host_arena_alloc(arena.get(), kMaxRetainedBytes);
+        EXPECT_EQ(GetMallocFaultTriggers(), 0);
+        EXPECT_EQ(reused, first);
+        ResetAllFaults();
+    }
+
+    // 2. Just above the 256 KB cap (single oversized chunk): reset destroys and unregisters it.
+    {
+        ScopedTestArena arena;
+        ASSERT_NE(arena.get(), nullptr);
+        void* oversized = game_activity_host_arena_alloc(arena.get(), kMaxRetainedBytes + 8U);
+        ASSERT_NE(oversized, nullptr);
+        EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(oversized));
+
+        game_activity_host_arena_reset(arena.get());
+        size_t total = 999;
+        size_t compacted = 999;
+        game_activity_host_arena_get_stats(arena.get(), &total, &compacted);
+        EXPECT_EQ(total, 0U);
+        EXPECT_EQ(compacted, 0U);
+        EXPECT_FALSE(GameActivityMotionEvent_isArenaPointer(oversized));
+    }
+
+    // 3. Multiple default chunks totaling above 256 KB: reset destroys and unregisters all chunks.
+    {
+        ScopedTestArena arena;
+        ASSERT_NE(arena.get(), nullptr);
+        void* first_chunk = nullptr;
+        void* last_chunk = nullptr;
+        for (size_t i = 0; i < (kMaxRetainedBytes / kDefaultChunkBytes) + 1U; ++i) {
+            void* p = game_activity_host_arena_alloc(arena.get(), kDefaultChunkBytes);
+            ASSERT_NE(p, nullptr);
+            if (i == 0) {
+                first_chunk = p;
+            }
+            last_chunk = p;
+        }
+        EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(first_chunk));
+        EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(last_chunk));
+
+        game_activity_host_arena_reset(arena.get());
+        size_t total = 999;
+        game_activity_host_arena_get_stats(arena.get(), &total, nullptr);
+        EXPECT_EQ(total, 0U);
+        EXPECT_FALSE(GameActivityMotionEvent_isArenaPointer(first_chunk));
+        EXPECT_FALSE(GameActivityMotionEvent_isArenaPointer(last_chunk));
+    }
+
+    // 4. End-to-end clear retains a small arena (<= 256 KB) and clears non-zero compactedBytes on
+    //    android_app_clear_motion_events.
+    {
+        HostActivitySession* session = CreateRunningSession();
+        ASSERT_TRUE(session->StallNative());
+        struct android_app* app = session->app();
+
+        ScopedMotionEvent empty_move(AMOTION_EVENT_ACTION_MOVE, 0);
+        for (uint64_t i = 0; i < kMaxMotionCap - 1U; ++i) {
+            empty_move.mutable_event()->eventTime = static_cast<int64_t>(i);
+            ASSERT_TRUE(session->TouchEvent(empty_move.event()));
+        }
+        {
+            ScopedMotionEvent small(AMOTION_EVENT_ACTION_MOVE,
+                                    static_cast<int64_t>(kMaxMotionCap - 1U),
+                                    /*pointer_count=*/1, /*history_size=*/2);
+            ASSERT_TRUE(session->TouchEvent(small.event()));
+        }
+        ScopedMotionEvent up(AMOTION_EVENT_ACTION_UP, static_cast<int64_t>(kMaxMotionCap));
+        ASSERT_TRUE(session->TouchEvent(up.event()));
+
+        int buf_ix = 0;
+        const float* axes = nullptr;
+        size_t total_before = 0;
+        size_t compacted_before = 0;
+        {
+            ScopedPthreadLock lock(&app->mutex);
+            buf_ix = app->currentInputBuffer;
+            const auto& buf = app->inputBuffers[buf_ix];
+            ASSERT_EQ(buf.motionEventsCount, kMaxMotionCap / 2U + 1U);
+            axes = buf.motionEvents[kMaxMotionCap / 2U - 1U].historicalAxisValues;
+            game_activity_host_app_get_arena_stats(app, buf_ix, &total_before, &compacted_before);
+        }
+        ASSERT_NE(axes, nullptr);
+        EXPECT_EQ(total_before, kDefaultChunkBytes);
+        EXPECT_EQ(compacted_before, kDefaultChunkBytes);
+
+        struct android_input_buffer* swapped = android_app_swap_input_buffers(app);
+        ASSERT_NE(swapped, nullptr);
+        android_app_clear_motion_events(swapped);
+
+        size_t total = 0;
+        size_t compacted = 999;
+        game_activity_host_app_get_arena_stats(app, buf_ix, &total, &compacted);
+        EXPECT_EQ(total, kDefaultChunkBytes);
+        EXPECT_EQ(compacted, 0U);
+        EXPECT_TRUE(GameActivityMotionEvent_isArenaPointer(axes));
+    }
 }
 
 } // namespace
