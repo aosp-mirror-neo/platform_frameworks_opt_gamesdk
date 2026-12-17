@@ -3,6 +3,12 @@ plugins {
     id 'jacoco'
 }
 
+def buildAndroidTests = gradle.startParameter.taskNames.any {
+    it.contains('AndroidTest') ||
+        it.contains('connectedCheck') ||
+        it.contains('createDebugCoverageReport')
+}
+
 buildDir = "../../out_game_activity"
 
 apply from: '../ndk_version.gradle'
@@ -44,7 +50,7 @@ android {
             testCoverageEnabled true
             externalNativeBuild {
                 cmake {
-                    arguments "-DBUILD_ANDROID_TESTS=ON"
+                    arguments "-DBUILD_ANDROID_TESTS=" + (buildAndroidTests ? "ON" : "OFF")
                 }
             }
         }
@@ -93,14 +99,20 @@ android {
         }
     }
 
-    // If we don't include this line the created .aar contains the c++ std lib
-    // at <.aar_file>/jni/<abi>/libc++_shared.so. When we have multiple
-    // libraries containing libc++_shared.so the linker complains because it
-    // can't choose between them. Because we use prefab we don't need to
-    // contents of the <.aar_file>/jni/* folder so we can just exclude it here
-    // to prevent the jni folder from being created.
-    packagingOptions {
-        exclude("jni/**/libc++_shared.so")
+}
+
+// Exclude .so files (such as libc++_shared.so) from published AARs so
+// consumers using Prefab do not hit duplicate libc++_shared.so merge
+// conflicts with other NDK libraries. Only debug androidTest builds retain
+// libgameactivity_test_native.so and libc++_shared.so for instrumentation.
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.packaging.jniLibs.excludes.add("**/*.so")
+    }
+    if (!buildAndroidTests) {
+        onVariants(selector().withBuildType("debug")) { variant ->
+            variant.packaging.jniLibs.excludes.add("**/*.so")
+        }
     }
 }
 
