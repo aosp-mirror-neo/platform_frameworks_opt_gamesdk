@@ -283,8 +283,9 @@ TEST(SwapIntervalLadderTest, SwapSlowerCeilingIncludesOneFrameMargin) {
 
 // The slower branch restores pipelining as a side effect, and does not report
 // that as a config change. So the caller must apply `next` even when
-// configChanged is false -- and the frame-time window is NOT cleared, so the
-// samples gathered while unpipelined carry over into the pipelined regime.
+// configChanged is false, and restart its deadline-miss window itself, as
+// ClassicPacingImplementation does: misses gathered while unpipelined do not
+// apply to the pipelined deadline.
 //
 // This is the one place where `next != current` and `configChanged == false`
 // disagree, and it is why LadderDecision keeps them separate.

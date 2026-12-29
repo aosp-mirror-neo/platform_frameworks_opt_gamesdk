@@ -986,13 +986,23 @@ TEST_F(SwappyCommonHostTest, UnpipelinedGpuOverrunSlipsFrameAndRestoresPipelineM
     harness.runFrames(150, 2ms, 2ms);
     ASSERT_EQ(harness.swappy().getCurrentPipelineMode(), PipelineMode::Off);
 
+    int intervalChangeCallbacks = 0;
+    SwappyTracer tracer{};
+    tracer.userData = &intervalChangeCallbacks;
+    tracer.swapIntervalChanged = [](void* data) { ++(*static_cast<int*>(data)); };
+    harness.swappy().addTracerCallbacks(tracer);
+
     // In PipelineMode::Off, 5ms CPU + 14ms GPU (19ms sequential) exceeds 16.67ms in
     // onPostSwap's waitForNextFrame, while pipelined max(5ms, 14ms) + 1ms = 15ms fits
-    // 60Hz, so SwapSlower restores PipelineMode::On without dropping to 30Hz.
-    harness.runFrames(150, 5ms, 14ms);
+    // 60Hz, so SwapSlower restores PipelineMode::On without dropping to 30Hz, not even
+    // on the frames right after pipelining is restored.
+    for (int frame = 0; frame < 150; ++frame) {
+        harness.runFrame(5ms, 14ms);
+        ASSERT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod) << "frame " << frame;
+    }
 
     EXPECT_EQ(harness.swappy().getCurrentPipelineMode(), PipelineMode::On);
-    EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+    EXPECT_EQ(intervalChangeCallbacks, 0);
 }
 
 TEST_F(SwappyCommonHostTest, ContinuousArrPanelCollapsesSwapIntervalToOneAtVotedRate) {

@@ -131,7 +131,7 @@ TEST(ClassicPacingImplTest, SteadyStatePreservesDurations) {
     EXPECT_NEAR(*followUp.vote.frameRateHz, 1e9f / 9'000'000.f, 0.05f);
 }
 
-TEST(ClassicPacingImplTest, MissedFramesWithinBudgetRestoresPipeliningWithoutClearingDurations) {
+TEST(ClassicPacingImplTest, MissedFramesWithinBudgetRestoresPipeliningAndRestartsMissWindow) {
     ClassicPacingImplementation pacing;
     // 22ms + 1ms FRAME_MARGIN <= 2 * 16.67ms upper bound: swapSlower restores
     // PipelineMode::On without changing autoSwapInterval or setting configChanged.
@@ -149,14 +149,78 @@ TEST(ClassicPacingImplTest, MissedFramesWithinBudgetRestoresPipeliningWithoutCle
     ASSERT_TRUE(result.vote.frameRateHz.has_value());
     EXPECT_NEAR(*result.vote.frameRateHz, 1e9f / 23'000'000.f, 0.05f);
 
-    // Samples were retained, so a follow-up decision still sees the full window.
+    // Misses counted against the unpipelined deadline do not apply to the
+    // pipelined one: the cooldown restarts and the misses go, while the cost stays.
     pacing.onWindowChanged();
     const PacingResult followUp = pacing.updateSwapInterval(PacingInputs{
             .refreshPeriod = k60Hz,
             .state = result.state,
             .votableRefreshPeriods = kSetFrameRateVotable,
     });
-    EXPECT_TRUE(followUp.vote.emitted());
+    EXPECT_FALSE(followUp.vote.emitted());
+
+    // Frame cost (22ms + 1ms FRAME_MARGIN = 23ms) was retained across the reset.
+    const PacingResult timingUpdate = pacing.onDisplayTimingsChanged(
+            PacingInputs{
+                    .refreshPeriod = k120Hz,
+                    .swapDuration = k120Hz,
+                    .state = result.state,
+                    .votableRefreshPeriods = kSetFrameRateVotable,
+            },
+            TimingChange{});
+    EXPECT_EQ(timingUpdate.state.swapInterval, 3);
+    ASSERT_TRUE(timingUpdate.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*timingUpdate.vote.frameRateHz, 1e9f / 23'000'000.f, 0.05f);
+}
+
+TEST(ClassicPacingImplTest, RestoringPipeliningDoesNotStepSlowerOnFollowingFrames) {
+    ClassicPacingImplementation pacing;
+    // 6ms CPU then 12ms GPU misses 60Hz back to back, while pipelined
+    // max(6ms, 12ms) + 1ms FRAME_MARGIN = 13ms fits it.
+    TimePoint now = feed(pacing, TimePoint{}, kFramesToFillWindow, k60Hz, 6ms, 12ms, /*miss=*/true);
+
+    const PacingResult restored = pacing.updateSwapInterval(PacingInputs{
+            .refreshPeriod = k60Hz,
+            .swapDuration = k60Hz,
+            .state = PacingState{.swapInterval = 1, .pipelineMode = PipelineMode::Off},
+            .votableRefreshPeriods = kSetFrameRateVotable,
+    });
+    ASSERT_FALSE(restored.configChanged);
+    ASSERT_EQ(restored.state.swapInterval, 1);
+    ASSERT_EQ(restored.state.pipelineMode, PipelineMode::On);
+
+    // Pipelined frames are on time. The earlier misses must not step the
+    // interval slower on the next frame, nor once decisions resume after the
+    // cooldown.
+    for (int frame = 0; frame < kFramesToFillWindow; ++frame) {
+        pacing.onFrameCompleted(FrameSample{
+                .timestamp = now,
+                .cpuTime = 6ms,
+                .gpuTime = 12ms,
+                .pipelineMode = PipelineMode::On,
+                .frameMissed = false,
+        });
+        now += k60Hz;
+        const PacingResult result = pacing.updateSwapInterval(PacingInputs{
+                .refreshPeriod = k60Hz,
+                .swapDuration = k60Hz,
+                .state = PacingState{.swapInterval = 1, .pipelineMode = PipelineMode::On},
+                .votableRefreshPeriods = kSetFrameRateVotable,
+        });
+        ASSERT_EQ(result.state.swapInterval, 1) << "frame " << frame;
+        ASSERT_FALSE(result.configChanged) << "frame " << frame;
+        ASSERT_EQ(result.state.pipelineMode, PipelineMode::On) << "frame " << frame;
+    }
+
+    // Confirm the miss window refilled and decisions resumed cleanly.
+    pacing.onWindowChanged();
+    const PacingResult afterCooldown = pacing.updateSwapInterval(PacingInputs{
+            .refreshPeriod = k60Hz,
+            .swapDuration = k60Hz,
+            .state = PacingState{.swapInterval = 1, .pipelineMode = PipelineMode::On},
+            .votableRefreshPeriods = kSetFrameRateVotable,
+    });
+    EXPECT_TRUE(afterCooldown.vote.emitted());
 }
 
 TEST(ClassicPacingImplTest, DisplayTimingChangeUsesMeasuredPipelineFrameTimeAndInitialVote) {
