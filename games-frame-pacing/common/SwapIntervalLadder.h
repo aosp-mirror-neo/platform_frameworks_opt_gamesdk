@@ -117,9 +117,10 @@ struct LadderDecision {
     //
     // This is NOT the same as `next != current`. The slower branch can turn
     // pipelining back on without changing the swap interval, and the original
-    // code reports that as no change -- so the sample window survives. Callers
-    // must apply `next` unconditionally and use this flag only for the
-    // reset-and-notify step.
+    // code reports that as no change. Callers must apply `next` unconditionally
+    // and use this flag only for the reset-and-notify step. A caller that sees
+    // pipelining restored this way should still drop its deadline misses, as
+    // ClassicPacingImplementation does: they were counted without pipelining.
     bool configChanged = false;
 
     LadderAction action = LadderAction::None;

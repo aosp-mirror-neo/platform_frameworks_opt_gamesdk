@@ -177,6 +177,13 @@ public:
 
         if (decision.configChanged) {
             mDurations.resetForNewDeadline();
+        } else if (inputs.state.pipelineMode == PipelineMode::Off &&
+                   decision.next.pipelineMode == PipelineMode::On) {
+            // swapSlower() restored pipelining without moving the interval. The
+            // misses behind it were counted against CPU and GPU work sharing one
+            // paced period, which is not the pipelined deadline. Left in the
+            // window, they stepped the interval slower on the next frame.
+            mDurations.resetForNewDeadline();
         }
 
         return PacingResult{
