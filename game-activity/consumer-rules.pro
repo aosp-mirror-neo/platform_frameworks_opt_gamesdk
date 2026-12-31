@@ -1,3 +1,4 @@
 -keep class androidx.core.graphics.Insets** { *; }
 -keep class androidx.core.view.WindowInsetsCompat** { *; }
+-keepclassmembers,includedescriptorclasses class com.google.androidgamesdk.GameActivity { native <methods>; }
 -keep class com.google.android.games.paddleboat.** { *; }
